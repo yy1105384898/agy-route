@@ -10,6 +10,7 @@ use gpui_kit::*;
 
 use crate::bridge::LocalProxyCandidate;
 use crate::bridge::listener::{BridgeStatusSnapshot, IdeRouterSnapshot};
+use crate::bridge::probe::ProxyTarget;
 use crate::bridge::split::{
     RouteRuleTarget, add_domain_rule, is_core_protected_domain, normalize_custom_domain,
     remove_domain_rule,
@@ -17,6 +18,9 @@ use crate::bridge::split::{
 use crate::core::autoswitch::{AutoSwitchCandidate, AutoSwitchStatus};
 use crate::core::browser::{CamoufoxInstallProgress, normalize_profile_dir_key};
 use crate::core::discovery::DetectedInstall;
+use crate::core::exporter::{
+    ExportFormat, ExportScope, filter_accounts_for_export, serialize_accounts_export,
+};
 use crate::core::acp_config::AcpConfigStatus;
 use crate::core::gemini_bridge::GeminiBridgeSnapshot;
 use crate::core::mcp_config::McpConfigStatus;
@@ -261,6 +265,12 @@ pub struct ImportModalState {
     pub error: Option<String>,
 }
 
+pub struct ExportModalState {
+    pub format: ExportFormat,
+    pub scope: ExportScope,
+    pub only_filtered: bool,
+}
+
 pub struct AccountManageModalState {
     pub account_id: String,
     pub notes_input: Entity<InputState>,
@@ -400,6 +410,7 @@ pub struct Workspace {
     pub relay_chain_expanded: bool,
     pub oauth_modal: Option<OAuthModalState>,
     pub import_modal: Option<ImportModalState>,
+    pub export_modal: Option<ExportModalState>,
     pub proxy_modal: Option<ProxyModalState>,
     pub settings_form: SettingsFormState,
     pub toast: Option<Toast>,
@@ -543,6 +554,7 @@ impl Workspace {
             relay_chain_expanded: false,
             oauth_modal: None,
             import_modal: None,
+            export_modal: None,
             proxy_modal: None,
             settings_form,
             toast: None,
@@ -804,13 +816,22 @@ impl Workspace {
                 local_port,
                 auth_url,
             } => {
+                let via = self.egress_fallback_label();
                 if let Some(m) = self.oauth_modal.as_mut() {
-                    m.selected_proxy_id = Some(proxy_id);
-                    m.local_port = Some(local_port);
+                    if !proxy_id.is_empty() {
+                        m.selected_proxy_id = Some(proxy_id);
+                    }
+                    m.local_port = (local_port > 0).then_some(local_port);
                     m.auth_url = Some(auth_url);
-                    m.status_text = format!(
-                        "本地回环回调已就绪，换码将强制走专属端口 127.0.0.1:{local_port}。请在对应出口浏览器打开链接完成授权。"
-                    );
+                    m.status_text = if local_port > 0 {
+                        format!(
+                            "本地回环回调已就绪，换码将强制走专属端口 127.0.0.1:{local_port}。请在对应出口浏览器打开链接完成授权。"
+                        )
+                    } else {
+                        format!(
+                            "本地回环回调已就绪，换码将经 {via} 执行（代理出口已关闭）。请在浏览器打开链接完成授权。"
+                        )
+                    };
                     m.in_progress = true;
                     m.error = None;
                 }
@@ -823,10 +844,12 @@ impl Workspace {
             BackendEvent::OAuthFinished(res) => match res {
                 Ok(email) => {
                     self.oauth_modal = None;
-                    self.set_toast(
-                        ToastKind::Ok,
-                        format!("账号添加成功并已绑定出口：{email}"),
-                    );
+                    let msg = if self.settings.proxy_egress_enabled {
+                        format!("账号添加成功并已绑定出口：{email}")
+                    } else {
+                        format!("账号添加成功：{email}")
+                    };
+                    self.set_toast(ToastKind::Ok, msg);
                 }
                 Err(err) => {
                     if let Some(m) = self.oauth_modal.as_mut() {
@@ -840,10 +863,19 @@ impl Workspace {
                 self.switching_account = None;
                 match res {
                     Ok(out) => {
-                        let port_label = if let Some(rp) = out.ide_router_port {
-                            format!("动态路由 127.0.0.1:{rp} -> {} :{}", out.proxy_name, out.local_port)
+                        let port_label = if out.local_port > 0 {
+                            if let Some(rp) = out.ide_router_port {
+                                format!(
+                                    "动态路由 127.0.0.1:{rp} -> {} :{}",
+                                    out.proxy_name, out.local_port
+                                )
+                            } else {
+                                format!("127.0.0.1:{}", out.local_port)
+                            }
+                        } else if let Some(rp) = out.ide_router_port {
+                            format!("前置分流 127.0.0.1:{rp} -> {}", out.proxy_name)
                         } else {
-                            format!("127.0.0.1:{}", out.local_port)
+                            out.proxy_name.clone()
                         };
                         let mut text = format!(
                             "已切换 {} -> {} ({port_label})",
@@ -851,7 +883,11 @@ impl Workspace {
                             out.email
                         );
                         if out.launched {
-                            text.push_str("，已通过独立路由启动");
+                            text.push_str(if out.local_port > 0 {
+                                "，已通过独立路由启动"
+                            } else {
+                                "，已启动客户端"
+                            });
                         }
                         if let Some(w) = out.warning {
                             text.push_str(&format!(" · 注意: {w}"));
@@ -889,15 +925,17 @@ impl Workspace {
             || self.settings.default_local_hop != snap.settings.default_local_hop;
         self.accounts = snap.accounts;
         self.proxies = snap.proxies;
-        // 若“添加账号”弹窗正处于无代理空态，在用户点击「一键使用本机代理」后自动帮选首个可用节点
-        if let Some(ref mut om) = self.oauth_modal {
-            if om.selected_proxy_id.is_none() {
-                if let Some(first_ok) = self
-                    .proxies
-                    .iter()
-                    .find(|p| p.enabled && p.hk_redirected != Some(true))
-                {
-                    om.selected_proxy_id = Some(first_ok.id.clone());
+        // 若“添加账号”弹窗正处于无代理空态，且代理出口已开启，自动帮选首个可用节点
+        if snap.settings.proxy_egress_enabled {
+            if let Some(ref mut om) = self.oauth_modal {
+                if om.selected_proxy_id.is_none() {
+                    if let Some(first_ok) = self
+                        .proxies
+                        .iter()
+                        .find(|p| p.enabled && p.hk_redirected != Some(true))
+                    {
+                        om.selected_proxy_id = Some(first_ok.id.clone());
+                    }
                 }
             }
         }
@@ -1169,13 +1207,85 @@ impl Workspace {
         list
     }
 
-    /// 判断账号是否处于“真正可用健康”状态（未禁用、无封禁/需验证/地区受限异常，且绑定了已启用且未送中的出口）。
+    /// 代理出口关闭时实际使用的出站目标展示文本（前置代理或本机直连）。
+    pub fn egress_fallback_label(&self) -> String {
+        ProxyTarget::from_hop_setting(&self.settings.default_local_hop).display_label()
+    }
+
+    /// 一键开启或关闭账号代理出口（关闭时清理 :109XX 节点桥接并走前置代理与现存分流规则）。
+    pub fn toggle_proxy_egress(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.proxy_egress_enabled = enabled;
+        self.send_cmd(BackendCmd::SetProxyEgressEnabled(enabled));
+        cx.notify();
+    }
+
+    pub fn open_export_modal(&mut self, cx: &mut Context<Self>) {
+        self.export_modal = Some(ExportModalState {
+            format: ExportFormat::Json,
+            scope: ExportScope::All,
+            only_filtered: self.has_active_account_filters(),
+        });
+        cx.notify();
+    }
+
+    pub fn close_export_modal(&mut self, cx: &mut Context<Self>) {
+        self.export_modal = None;
+        cx.notify();
+    }
+
+    pub fn export_target_accounts(
+        &self,
+        scope: ExportScope,
+        only_filtered: bool,
+    ) -> Vec<AccountRecord> {
+        let base: Vec<AccountRecord> = if only_filtered {
+            self.filtered_accounts().into_iter().cloned().collect()
+        } else {
+            self.accounts.clone()
+        };
+        filter_accounts_for_export(&base, scope)
+    }
+
+    pub fn copy_accounts_export_to_clipboard(
+        &mut self,
+        accounts: &[AccountRecord],
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if accounts.is_empty() {
+            self.set_toast(ToastKind::Err, "当前条件下没有可导出的有效账号凭证");
+            cx.notify();
+            return;
+        }
+        match serialize_accounts_export(accounts, format) {
+            Ok(content) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(content));
+                self.set_toast(
+                    ToastKind::Ok,
+                    format!(
+                        "已复制 {} 个账号的 {} 明文凭证到剪贴板，请妥善保管",
+                        accounts.len(),
+                        format.as_str().to_uppercase()
+                    ),
+                );
+            }
+            Err(e) => {
+                self.set_toast(ToastKind::Err, format!("导出序列化失败: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 判断账号是否处于“真正可用健康”状态（未禁用、无封禁/需验证/地区受限异常；代理出口开启时还需绑定健康节点）。
     pub fn is_account_healthy(&self, a: &AccountRecord) -> bool {
         if a.disabled {
             return false;
         }
         if a.quota.as_ref().is_some_and(|q| q.has_ide_issue()) {
             return false;
+        }
+        if !self.settings.proxy_egress_enabled {
+            return true;
         }
         self.proxy_for(a.bound_proxy_id.as_deref())
             .is_some_and(|p| p.enabled && p.hk_redirected != Some(true))
@@ -1330,7 +1440,11 @@ impl Workspace {
     }
 
     pub fn open_oauth_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let first_free = self.available_free_proxies(None).first().map(|p| p.id.clone());
+        let first_free = if self.settings.proxy_egress_enabled {
+            self.available_free_proxies(None).first().map(|p| p.id.clone())
+        } else {
+            None
+        };
         let proxy_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索代理：名称 / 地区 / IP / 端口")
         });
@@ -1348,6 +1462,14 @@ impl Workspace {
             InputState::new(window, cx)
                 .placeholder("粘贴 refresh_token (1//...) 或 JSON，无需填邮箱")
         });
+        let init_status = if self.settings.proxy_egress_enabled {
+            "选择代理出口后，可选择浏览器 OAuth 登录或直接粘贴 Refresh Token 导入。".to_string()
+        } else {
+            format!(
+                "当前已关闭账号代理出口，将直接经 {} 完成浏览器 OAuth 登录或 Refresh Token 导入。",
+                self.egress_fallback_label()
+            )
+        };
         self.oauth_modal = Some(OAuthModalState {
             mode: AddAccountMode::OAuth,
             selected_proxy_id: first_free,
@@ -1357,7 +1479,7 @@ impl Workspace {
             rt_input,
             auth_url: None,
             local_port: None,
-            status_text: "选择代理出口后，可选择浏览器 OAuth 登录或直接粘贴 Refresh Token 导入。".into(),
+            status_text: init_status,
             in_progress: false,
             error: None,
         });
@@ -1371,17 +1493,28 @@ impl Workspace {
     }
 
     pub fn start_oauth(&mut self, cx: &mut Context<Self>) {
+        let egress_on = self.settings.proxy_egress_enabled;
+        let fallback_label = self.egress_fallback_label();
         let Some(ref mut m) = self.oauth_modal else {
             return;
         };
-        let Some(pid) = m.selected_proxy_id.clone() else {
-            m.error = Some("请先添加并选择一条可用代理出口".into());
-            cx.notify();
-            return;
+        let pid = if egress_on {
+            let Some(p) = m.selected_proxy_id.clone() else {
+                m.error = Some("请先添加并选择一条可用代理出口".into());
+                cx.notify();
+                return;
+            };
+            p
+        } else {
+            m.selected_proxy_id.clone().unwrap_or_default()
         };
         m.in_progress = true;
         m.error = None;
-        m.status_text = "正在启动本地桥接与 OAuth 回调监听...".into();
+        m.status_text = if pid.is_empty() {
+            format!("正在启动 OAuth 回调监听（将经 {fallback_label} 换码）...")
+        } else {
+            "正在启动本地桥接与 OAuth 回调监听...".into()
+        };
         self.send_cmd(BackendCmd::StartOAuth {
             proxy_id: pid,
             client_key: None,
@@ -1390,13 +1523,20 @@ impl Workspace {
     }
 
     pub fn submit_rt_via_proxy(&mut self, cx: &mut Context<Self>) {
+        let egress_on = self.settings.proxy_egress_enabled;
+        let fallback_label = self.egress_fallback_label();
         let Some(ref mut m) = self.oauth_modal else {
             return;
         };
-        let Some(pid) = m.selected_proxy_id.clone() else {
-            m.error = Some("请先选择此账号绑定的代理出口".into());
-            cx.notify();
-            return;
+        let pid = if egress_on {
+            let Some(p) = m.selected_proxy_id.clone() else {
+                m.error = Some("请先选择此账号绑定的代理出口".into());
+                cx.notify();
+                return;
+            };
+            p
+        } else {
+            m.selected_proxy_id.clone().unwrap_or_default()
         };
         let raw_input = m.rt_input.read(cx).value().trim().to_string();
         if raw_input.is_empty() {
@@ -1406,7 +1546,11 @@ impl Workspace {
         }
         m.in_progress = true;
         m.error = None;
-        m.status_text = "正在经所选出口验证 refresh_token 并自动识别邮箱...".into();
+        m.status_text = if pid.is_empty() {
+            format!("正在经 {fallback_label} 验证 refresh_token 并自动识别邮箱...")
+        } else {
+            "正在经所选出口验证 refresh_token 并自动识别邮箱...".into()
+        };
         self.send_cmd(BackendCmd::ImportRefreshTokenViaProxy {
             proxy_id: pid,
             raw_input,
@@ -1858,6 +2002,11 @@ impl Workspace {
         }
         if self.import_modal.is_some() {
             self.import_modal = None;
+            cx.notify();
+            return true;
+        }
+        if self.export_modal.is_some() {
+            self.export_modal = None;
             cx.notify();
             return true;
         }
@@ -2353,9 +2502,16 @@ impl Workspace {
         let Some(ref m) = self.oauth_modal else {
             return;
         };
-        let (Some(proxy_id), Some(auth_url)) = (m.selected_proxy_id.clone(), m.auth_url.clone())
-        else {
+        let Some(auth_url) = m.auth_url.clone() else {
             return;
+        };
+        let proxy_id = if self.settings.proxy_egress_enabled {
+            let Some(pid) = m.selected_proxy_id.clone() else {
+                return;
+            };
+            pid
+        } else {
+            m.selected_proxy_id.clone().unwrap_or_default()
         };
         let local_port = m.local_port.unwrap_or(0);
         self.send_cmd(BackendCmd::OpenOAuthInBrowser {
@@ -2420,8 +2576,22 @@ impl Workspace {
     }
 
     fn render_topbar(&self, this: &Entity<Self>, palette: &Palette) -> impl IntoElement {
-        let router_ok = self.ide_router.listening && self.ide_router.proxy_name.is_some();
-        let hop_ok = self.settings.default_local_hop.trim().is_empty() || self.hop_status.online;
+        let hop_direct = self.settings.default_local_hop.trim().is_empty();
+        let hop_ok = hop_direct || self.hop_status.online;
+        let router_ok = if self.settings.proxy_egress_enabled {
+            self.ide_router.listening && self.ide_router.proxy_name.is_some()
+        } else if hop_direct {
+            true
+        } else {
+            self.ide_router.listening && self.hop_status.online
+        };
+        let top_route_label = if !self.settings.proxy_egress_enabled && hop_direct {
+            "直连".to_string()
+        } else if !self.settings.proxy_egress_enabled {
+            format!(":{} · 前置", self.ide_router.port)
+        } else {
+            format!(":{}", self.ide_router.port)
+        };
 
         let nav_group_item = |id: &'static str,
                               label: &'static str,
@@ -2563,7 +2733,7 @@ impl Workspace {
                     true,
                     7.,
                 ))
-                .child(format!(":{}", self.ide_router.port)),
+                .child(top_route_label),
         );
 
         // 右置图标 1：账号一键遮蔽（隐私模式，Ctrl/Cmd+Shift+M）
@@ -2748,6 +2918,8 @@ impl Render for Workspace {
             let hop_direct = hop_raw.is_empty();
             let hop_ok = hop_direct || self.hop_status.online;
 
+            let egress_enabled = self.settings.proxy_egress_enabled;
+            let this_egress_toggle = this.clone();
             let this_hop_direct = this.clone();
             let this_hop_recheck = this.clone();
             let this_hop_cfg = this.clone();
@@ -2847,85 +3019,144 @@ impl Render for Workspace {
                 ]))
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(7.))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded_xl()
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(if hop_ok {
-                            palette.border
-                        } else {
-                            palette.status_err.opacity(0.45)
-                        })
-                        .child(status_dot(
-                            if hop_ok {
-                                palette.status_ok
-                            } else {
-                                palette.status_err
-                            },
-                            true,
-                            6.5,
-                        ))
+                        .gap(px(8.))
                         .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if hop_ok {
-                                    palette.text_secondary
+                            h_flex()
+                                .id("net-egress-toggle")
+                                .test_support()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(10.))
+                                .py(px(4.5))
+                                .rounded_xl()
+                                .bg(if egress_enabled {
+                                    palette.card_bg
                                 } else {
-                                    palette.status_err
+                                    palette.warn_tint
                                 })
-                                .child(if hop_direct {
-                                    "前置跳板: 直连".to_string()
-                                } else if self.hop_status.online {
-                                    format!(
-                                        "跳板 {} ({}ms)",
-                                        self.hop_status.addr,
-                                        self.hop_status.latency_ms.unwrap_or(0)
-                                    )
+                                .border_1()
+                                .border_color(if egress_enabled {
+                                    palette.border
                                 } else {
-                                    format!("跳板 {} (离线)", self.hop_status.addr)
-                                }),
-                        )
-                        .child(hop_quick_pills)
-                        .child(
-                            div()
-                                .id("net-hop-recheck")
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded_md()
+                                    palette.status_warn.opacity(0.55)
+                                })
                                 .cursor_pointer()
-                                .hover(|s| s.bg(palette.subtle_bg))
-                                .text_size(px(10.5))
-                                .text_color(palette.text_muted)
+                                .hover(|s| s.opacity(0.9))
                                 .on_click(move |_, _, cx| {
-                                    let _ = this_hop_recheck.update(cx, |w, _| {
-                                        w.send_cmd(BackendCmd::RefreshLiveTelemetry);
+                                    let _ = this_egress_toggle.update(cx, |w, cx| {
+                                        let next = !w.settings.proxy_egress_enabled;
+                                        w.toggle_proxy_egress(next, cx);
                                     });
                                 })
-                                .child("检测"),
+                                .child(status_dot(
+                                    if egress_enabled {
+                                        palette.status_ok
+                                    } else {
+                                        palette.accent_amber
+                                    },
+                                    egress_enabled,
+                                    6.5,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if egress_enabled {
+                                            palette.text_primary
+                                        } else {
+                                            palette.accent_amber
+                                        })
+                                        .child(if egress_enabled {
+                                            "代理出口: 开"
+                                        } else {
+                                            "代理出口: 关（走前置）"
+                                        }),
+                                ),
                         )
                         .child(
-                            div()
-                                .id("net-hop-cfg")
-                                .px(px(5.))
-                                .py(px(2.))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.subtle_bg))
-                                .on_click(move |_, window, cx| {
-                                    let _ = this_hop_cfg.update(cx, |w, cx| {
-                                        w.settings_section = SettingsSection::Proxy;
-                                        w.switch_tab(NavTab::Settings, window, cx);
-                                    });
+                            h_flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded_xl()
+                                .bg(palette.card_bg)
+                                .border_1()
+                                .border_color(if hop_ok {
+                                    palette.border
+                                } else {
+                                    palette.status_err.opacity(0.45)
                                 })
-                                .child(lucide_icon(
-                                    CatalogIcon::Settings,
-                                    12.,
-                                    palette.text_muted,
-                                )),
+                                .child(status_dot(
+                                    if hop_ok {
+                                        palette.status_ok
+                                    } else {
+                                        palette.status_err
+                                    },
+                                    true,
+                                    6.5,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if hop_ok {
+                                            palette.text_secondary
+                                        } else {
+                                            palette.status_err
+                                        })
+                                        .child(if hop_direct {
+                                            "前置跳板: 直连".to_string()
+                                        } else if self.hop_status.online {
+                                            format!(
+                                                "跳板 {} ({}ms)",
+                                                self.hop_status.addr,
+                                                self.hop_status.latency_ms.unwrap_or(0)
+                                            )
+                                        } else {
+                                            format!("跳板 {} (离线)", self.hop_status.addr)
+                                        }),
+                                )
+                                .child(hop_quick_pills)
+                                .child(
+                                    div()
+                                        .id("net-hop-recheck")
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.subtle_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = this_hop_recheck.update(cx, |w, _| {
+                                                w.send_cmd(BackendCmd::RefreshLiveTelemetry);
+                                            });
+                                        })
+                                        .child("检测"),
+                                )
+                                .child(
+                                    div()
+                                        .id("net-hop-cfg")
+                                        .px(px(5.))
+                                        .py(px(2.))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.subtle_bg))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = this_hop_cfg.update(cx, |w, cx| {
+                                                w.settings_section = SettingsSection::Proxy;
+                                                w.switch_tab(NavTab::Settings, window, cx);
+                                            });
+                                        })
+                                        .child(lucide_icon(
+                                            CatalogIcon::Settings,
+                                            12.,
+                                            palette.text_muted,
+                                        )),
+                                ),
                         ),
                 )
         };
@@ -3065,15 +3296,21 @@ impl Render for Workspace {
                         cx.notify();
                     });
                 })
-                .child(lucide_icon(icon, 15., fg))
+                .child(div().flex_shrink_0().child(lucide_icon(icon, 15., fg)))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(self.display_text_redacted(&t.text)),
                 )
-                .child(lucide_icon(CatalogIcon::X, 12., fg.opacity(0.65)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(lucide_icon(CatalogIcon::X, 12., fg.opacity(0.65))),
+                )
         });
 
         div()
@@ -3137,6 +3374,9 @@ impl Render for Workspace {
             })
             .when(self.import_modal.is_some(), |el| {
                 el.child(modals::render_import_modal(self, &this, &palette))
+            })
+            .when(self.export_modal.is_some(), |el| {
+                el.child(modals::render_export_modal(self, &this, &palette))
             })
             .when(self.proxy_modal.is_some(), |el| {
                 el.child(modals::render_proxy_modal(self, &this, &palette))

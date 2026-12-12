@@ -8,6 +8,7 @@ pub mod cdp_client;
 pub mod cli_shims;
 pub mod cli_statusline;
 pub mod discovery;
+pub mod exporter;
 pub mod fingerprint;
 pub mod gemini_bridge;
 pub mod ide_scope_bridge;

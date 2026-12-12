@@ -680,6 +680,24 @@ impl BridgeManager {
         Ok(actual_port)
     }
 
+    /// 停止单个 Managed 节点监听（如代理出口关闭状态下临时探活后的清理）。
+    pub async fn stop_node(&self, proxy_id: &str) {
+        let mut map = self.running.lock().await;
+        if let Some(entry) = map.remove(proxy_id) {
+            let _ = entry.stop_tx.send(true);
+        }
+    }
+
+    /// 仅停止所有 Managed 账号节点本地桥接（:109XX）并清空 IDE 动态路由中的账号节点引用，
+    /// 保留 :18921 分流监听以继续承接前置代理与本机直连分流。
+    pub async fn stop_node_bridges(&self) {
+        self.clear_ide_route().await;
+        let mut map = self.running.lock().await;
+        for (_, entry) in map.drain() {
+            let _ = entry.stop_tx.send(true);
+        }
+    }
+
     pub async fn stop_all(&self) {
         self.clear_ide_route().await;
         if let Some(router) = self.ide_router.lock().await.take() {

@@ -12,7 +12,8 @@ use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::bridge::listener::{BridgeStatusSnapshot, IdeRouterSnapshot};
 use crate::bridge::probe::{
-    DEFAULT_PREFLIGHT_TIMEOUT_SECS, preflight_google_api_via_port, probe_node_via_bridge,
+    DEFAULT_PREFLIGHT_TIMEOUT_SECS, ProxyTarget, preflight_google_api_for_target,
+    preflight_google_api_via_port, probe_node_via_bridge,
 };
 use crate::bridge::split::IdeSplitPolicy;
 use crate::bridge::{
@@ -21,7 +22,7 @@ use crate::bridge::{
 use crate::core::autostart::{is_autostart_enabled, set_autostart};
 use crate::core::autoswitch::{
     AutoSwitchCandidate, AutoSwitchStatus, merge_live_probe_into_account,
-    probe_running_ide_readonly, rank_auto_switch_candidates_with_order,
+    probe_running_ide_readonly, rank_auto_switch_candidates_with_egress,
 };
 use crate::core::cli_shims::{
     clean_legacy_ps_profile_agy_wrapper, inspect_cli_shim_status, install_cli_shims,
@@ -36,12 +37,18 @@ use crate::core::mcp_config::{
     McpConfigStatus, inspect_mcp_config_status, install_mcp_to_client, uninstall_mcp_from_client,
 };
 use crate::core::browser::{
-    CamoufoxInstallProgress, create_oauth_profile, detect_camoufox, install_camoufox_from_github,
-    launch_account_browser, launch_account_browser_with_addons, launch_camoufox_profile,
-    list_running_browser_profiles, sync_browser_profiles_from_registry,
+    CamoufoxInstallProgress, create_oauth_profile_named, detect_camoufox,
+    install_camoufox_from_github, launch_account_browser_for_target,
+    launch_camoufox_profile_for_target, list_running_browser_profiles,
+    sync_browser_profiles_from_registry,
 };
 use crate::core::discovery::{
     DetectedInstall, detect_antigravity, pick_executable_dialog, pick_folder_dialog,
+    save_file_dialog,
+};
+use crate::core::exporter::{
+    ExportFormat, ExportScope, default_export_filename, filter_accounts_for_export,
+    serialize_accounts_export, write_accounts_export_file,
 };
 use crate::core::fingerprint::restore_baseline;
 use crate::core::gemini_bridge::{
@@ -60,25 +67,27 @@ use crate::core::models::{
     GEMINI_WEB_APP_URL, HopStatus, OAuthToken, ProbeResult, ProxyNode, SwitchEvent, SwitchTarget,
 };
 use crate::core::oauth::{
-    ensure_fresh_token_via_bridge, exchange_code_via_bridge, fetch_userinfo_via_bridge,
-    prepare_oauth_flow, refresh_access_token_via_bridge,
+    ensure_fresh_token_via_target, exchange_code_via_target, fetch_userinfo_via_target,
+    prepare_oauth_flow, refresh_access_token_via_target,
 };
 use crate::core::ide_ui::{
     HostCallbacks, PowertoolsHostHandle, dispose_page_overlay_surfaces, spawn_powertools_host,
 };
 use crate::core::process::{
-    IdeRuntimeStatus, close_desktop_processes, inspect_ide_runtime, install_ide_shortcut,
-    is_ide_shortcut_installed, launch_desktop_with_proxy_args, remove_ide_shortcut,
+    IdeRuntimeStatus, close_desktop_processes, inspect_ide_runtime_for_settings,
+    install_ide_shortcut, is_ide_shortcut_installed, launch_desktop_with_optional_proxy_args,
+    remove_ide_shortcut,
 };
 use crate::core::quota::{
-    BanProbeResult, StatusChangeAlert, detect_account_status_change, fetch_single_account_quota,
-    fetch_single_account_quota_light, probe_single_account_ban, select_due_accounts_for_refresh,
+    BanProbeResult, StatusChangeAlert, detect_account_status_change,
+    fetch_single_account_quota_light_via_target, fetch_single_account_quota_via_target,
+    probe_single_account_ban_via_target, select_due_accounts_for_refresh,
 };
 use crate::core::storage::Store;
 use crate::core::switcher::{
     HotReloadIdeRouteOutcome, SwitchOptions, SwitchOutcome, detect_active_system_state,
-    perform_account_switch, resolve_account_query, resolve_bound_proxy,
-    sync_ide_route_guarded_for_hot_reload, sync_ide_route_to_active_account,
+    perform_account_switch, resolve_account_http_target, resolve_account_query,
+    resolve_bound_proxy, sync_ide_route_guarded_for_hot_reload, sync_ide_route_to_active_account,
 };
 
 /// GUI 发往独立 Tokio 后台线程的命令。
@@ -97,6 +106,14 @@ pub enum BackendCmd {
     SaveSettings(AppSettings),
     /// 轻量持久化账号隐私一键遮蔽状态（避免触发 shims/路由重刷或覆盖 UI Toast）
     SetPrivacyMask(bool),
+    /// 一键开启或关闭账号代理出口（关闭时立即停止 :109XX 节点桥接并热切换 :18921 走前置代理与现存分流规则）
+    SetProxyEgressEnabled(bool),
+    /// 弹出系统保存对话框导出账号明文凭证（支持指定账号列表或按范围导出）
+    ExportAccountsToFile {
+        account_ids: Option<Vec<String>>,
+        format: ExportFormat,
+        scope: ExportScope,
+    },
     UpsertProxy(ProxyNode),
     /// 一键基于本机代理（Clash / FlClash / v2rayN / Xray 等）创建或复用托管代理桥接节点，降低无独立 IP 用户的上手门槛
     CreateLocalProxyNode {
@@ -466,7 +483,6 @@ async fn collect_snapshot(
     let detected_local_hops = detect_local_proxy_candidates().await;
     let reg_raw = settings.browser_registry_path.trim().to_string();
     let settings_for_detect = settings.clone();
-    let router_port = settings.ide_router_port;
     let (
         browser_registry,
         detected_antigravity,
@@ -482,7 +498,7 @@ async fn collect_snapshot(
         let detected = detect_antigravity(SwitchTarget::Classic, &settings_for_detect);
         let agy_cli = crate::core::process::detect_agy_cli_path(&settings_for_detect)
             .map(|p| p.display().to_string());
-        let runtime = inspect_ide_runtime(SwitchTarget::Classic, router_port);
+        let runtime = inspect_ide_runtime_for_settings(SwitchTarget::Classic, &settings_for_detect);
         let running_profiles = list_running_browser_profiles();
         (reg, detected, agy_cli, runtime, running_profiles)
     })
@@ -492,7 +508,7 @@ async fn collect_snapshot(
     let gemini_bridge = auto_rt.gemini_bridge.snapshot(store.data_dir()).await;
     let events = store.list_switch_events(120)?;
     let (active_keyring_email, active_agy_installation_id) = detect_active_system_state(&settings);
-    let recommended_next = rank_auto_switch_candidates_with_order(
+    let recommended_next = rank_auto_switch_candidates_with_egress(
         &accounts,
         &proxies,
         None,
@@ -504,6 +520,8 @@ async fn collect_snapshot(
         settings.auto_switch_trigger_pct,
         &settings.auto_switch_order,
         settings.auto_switch_fallback_pool,
+        settings.proxy_egress_enabled,
+        &settings.default_local_hop,
         chrono::Utc::now().timestamp(),
     )
     .into_iter()
@@ -602,6 +620,66 @@ async fn launch_ide_with_active_route_inner(
     extra_args: &[String],
 ) -> Result<String> {
     let settings = store.load_settings()?;
+    if !settings.proxy_egress_enabled {
+        bridge
+            .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+            .await;
+        bridge.clear_ide_route().await;
+        let http_target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+        preflight_google_api_for_target(&http_target, DEFAULT_PREFLIGHT_TIMEOUT_SECS)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "已中止启动 Antigravity：经 {} 无法连通 Google API（{e}）。请检查前置代理或网络后重试",
+                    http_target.display_label()
+                )
+            })?;
+        let launch_port = if !settings.default_local_hop.trim().is_empty() {
+            Some(
+                bridge
+                    .ensure_ide_router_running(settings.ide_router_port)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let settings_for_inspect = settings.clone();
+        let runtime = tokio::task::spawn_blocking(move || {
+            inspect_ide_runtime_for_settings(SwitchTarget::Classic, &settings_for_inspect)
+        })
+        .await
+        .map_err(|e| anyhow!("检测运行中 IDE 状态异常: {e}"))?;
+        let mut closed_unmanaged = 0usize;
+        if runtime.running && !runtime.managed {
+            closed_unmanaged = tokio::task::spawn_blocking(|| {
+                close_desktop_processes(SwitchTarget::Classic, 15)
+            })
+            .await
+            .map_err(|e| anyhow!("关闭未托管 Antigravity 进程任务异常: {e}"))??;
+        }
+        let exe = launch_desktop_with_optional_proxy_args(
+            SwitchTarget::Classic,
+            launch_port,
+            &settings,
+            extra_args,
+        )?;
+        let closed_note = if closed_unmanaged > 0 {
+            format!(" · 已先接管关闭 {closed_unmanaged} 个旧进程")
+        } else {
+            String::new()
+        };
+        let route_desc = match launch_port {
+            Some(rp) => format!("分流 127.0.0.1:{rp} -> {}", http_target.display_label()),
+            None => "本机直连（无工具代理）".to_string(),
+        };
+        return Ok(format!(
+            "已启动 {}（代理出口已关闭 · {route_desc}）{closed_note}",
+            exe.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Antigravity"),
+        ));
+    }
+
     let Some((acc, proxy, router_port)) = sync_ide_route_to_active_account(store, bridge).await?
     else {
         anyhow::bail!(
@@ -616,8 +694,9 @@ async fn launch_ide_with_active_route_inner(
     preflight_active_ide_route(store, &acc, &proxy, router_port, "启动 Antigravity").await?;
     // 单实例锁护栏：若本机已有未托管运行的 Antigravity 实例，Electron 会静默吞掉新传入的
     // `--proxy-server` 与 `--host-resolver-rules` 参数导致裸连。先执行受控冷关（失败即 Fail-Closed 中止）。
+    let settings_for_inspect = settings.clone();
     let runtime = tokio::task::spawn_blocking(move || {
-        inspect_ide_runtime(SwitchTarget::Classic, router_port)
+        inspect_ide_runtime_for_settings(SwitchTarget::Classic, &settings_for_inspect)
     })
     .await
     .map_err(|e| anyhow!("检测运行中 IDE 状态异常: {e}"))?;
@@ -629,7 +708,12 @@ async fn launch_ide_with_active_route_inner(
         .await
         .map_err(|e| anyhow!("关闭未托管 Antigravity 进程任务异常: {e}"))??;
     }
-    let exe = launch_desktop_with_proxy_args(SwitchTarget::Classic, router_port, &settings, extra_args)?;
+    let exe = launch_desktop_with_optional_proxy_args(
+        SwitchTarget::Classic,
+        Some(router_port),
+        &settings,
+        extra_args,
+    )?;
     let closed_note = if closed_unmanaged > 0 {
         format!(" · 已先接管关闭 {closed_unmanaged} 个未托管旧进程")
     } else {
@@ -653,6 +737,50 @@ async fn takeover_running_ide_inner(
 ) -> Result<String> {
     let _guard = auto_rt.switch_lock.lock().await;
     let settings = store.load_settings()?;
+    if !settings.proxy_egress_enabled {
+        bridge
+            .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+            .await;
+        bridge.clear_ide_route().await;
+        let http_target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+        preflight_google_api_for_target(&http_target, DEFAULT_PREFLIGHT_TIMEOUT_SECS)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "已中止托管重启 Antigravity（保留当前窗口）：经 {} 无法连通 Google API（{e}）",
+                    http_target.display_label()
+                )
+            })?;
+        let launch_port = if !settings.default_local_hop.trim().is_empty() {
+            Some(
+                bridge
+                    .ensure_ide_router_running(settings.ide_router_port)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let closed = tokio::task::spawn_blocking(|| close_desktop_processes(SwitchTarget::Classic, 15))
+            .await
+            .map_err(|e| anyhow!("托管重启任务异常: {e}"))??;
+        let exe = launch_desktop_with_optional_proxy_args(
+            SwitchTarget::Classic,
+            launch_port,
+            &settings,
+            &[],
+        )?;
+        let route_desc = match launch_port {
+            Some(rp) => format!("分流 127.0.0.1:{rp} -> {}", http_target.display_label()),
+            None => "本机直连（无工具代理）".to_string(),
+        };
+        return Ok(format!(
+            "已重启 {}（关闭 {closed} 个旧进程 · 代理出口已关闭 · {route_desc}）",
+            exe.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Antigravity"),
+        ));
+    }
+
     let Some((acc, proxy, router_port)) = sync_ide_route_to_active_account(store, bridge).await?
     else {
         anyhow::bail!(
@@ -667,7 +795,12 @@ async fn takeover_running_ide_inner(
     let closed = tokio::task::spawn_blocking(|| close_desktop_processes(SwitchTarget::Classic, 15))
         .await
         .map_err(|e| anyhow!("托管重启任务异常: {e}"))??;
-    let exe = launch_desktop_with_proxy_args(SwitchTarget::Classic, router_port, &settings, &[])?;
+    let exe = launch_desktop_with_optional_proxy_args(
+        SwitchTarget::Classic,
+        Some(router_port),
+        &settings,
+        &[],
+    )?;
     Ok(format!(
         "已托管重启 {}（关闭 {closed} 个未托管进程）· {} -> 127.0.0.1:{router_port} ({})",
         exe.file_name()
@@ -695,7 +828,7 @@ async fn switch_to_best_next_ide_inner(
     let active_model = active_model_override.unwrap_or("");
     let depleted = depleted_group_override.unwrap_or("");
 
-    let candidates = rank_auto_switch_candidates_with_order(
+    let candidates = rank_auto_switch_candidates_with_egress(
         &accounts,
         &proxies,
         None,
@@ -707,6 +840,8 @@ async fn switch_to_best_next_ide_inner(
         settings.auto_switch_trigger_pct,
         &settings.auto_switch_order,
         settings.auto_switch_fallback_pool,
+        settings.proxy_egress_enabled,
+        &settings.default_local_hop,
         chrono::Utc::now().timestamp(),
     );
     let eff_min = settings.auto_switch_min_pct.max(settings.auto_switch_trigger_pct);
@@ -952,12 +1087,18 @@ async fn spawn_control_server(
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                         .to_string()
                 } else if first.starts_with("POST /api/reload") {
-                    if let Ok(proxies) = st.list_proxies() {
-                        let _ = b.sync_nodes(&proxies).await;
-                        b.refresh_ide_route_from_nodes(&proxies).await;
+                    let settings = st.load_settings().unwrap_or_default();
+                    b.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                        .await;
+                    if settings.proxy_egress_enabled {
+                        if let Ok(proxies) = st.list_proxies() {
+                            let _ = b.sync_nodes(&proxies).await;
+                            b.refresh_ide_route_from_nodes(&proxies).await;
+                        }
+                    } else {
+                        b.stop_node_bridges().await;
                     }
                     let _ = sync_ide_route_guarded_for_hot_reload(&st, &b).await;
-                    let settings = st.load_settings().unwrap_or_default();
                     host.set_enabled(settings.ide_enhance_enabled);
                     host.broadcast_settings(st.data_dir(), &settings).await;
                     emit_state(&st, &b, &art, &tx).await;
@@ -970,10 +1111,10 @@ async fn spawn_control_server(
                     let (active_email, _) = detect_active_system_state(&settings);
                     let router = b.ide_router_snapshot(settings.ide_router_port).await;
                     let auto_status = art.snapshot(&settings).await;
-                    let ide_runtime = inspect_ide_runtime(SwitchTarget::Classic, settings.ide_router_port);
+                    let ide_runtime = inspect_ide_runtime_for_settings(SwitchTarget::Classic, &settings);
                     let detected_ag = detect_antigravity(SwitchTarget::Classic, &settings);
                     let overlay_connected = host.is_connected();
-                    let next = rank_auto_switch_candidates_with_order(
+                    let next = rank_auto_switch_candidates_with_egress(
                         &accounts,
                         &proxies,
                         None,
@@ -985,12 +1126,15 @@ async fn spawn_control_server(
                         settings.auto_switch_trigger_pct,
                         &settings.auto_switch_order,
                         settings.auto_switch_fallback_pool,
+                        settings.proxy_egress_enabled,
+                        &settings.default_local_hop,
                         chrono::Utc::now().timestamp(),
                     )
                     .into_iter()
                     .next();
                     let payload = serde_json::json!({
                         "ok": true,
+                        "proxy_egress_enabled": settings.proxy_egress_enabled,
                         "ide_running": ide_runtime.running,
                         "ide_managed": ide_runtime.managed,
                         "cdp_ready": ide_runtime.cdp_ready,
@@ -1069,8 +1213,30 @@ async fn spawn_control_server(
                         let acc = st
                             .get_account(account_id)?
                             .ok_or_else(|| anyhow!("目标账号不存在: {account_id}"))?;
-                        let proxy = crate::core::switcher::resolve_bound_proxy(&st, &acc)?;
                         let settings = st.load_settings().unwrap_or_default();
+                        if !settings.proxy_egress_enabled {
+                            b.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                                .await;
+                            b.clear_ide_route().await;
+                            let hop_label =
+                                ProxyTarget::from_hop_setting(&settings.default_local_hop)
+                                    .display_label();
+                            let actual_port = if !settings.default_local_hop.trim().is_empty() {
+                                b.ensure_ide_router_running(settings.ide_router_port).await?
+                            } else {
+                                settings.ide_router_port
+                            };
+                            emit_state(&st, &b, &art, &tx).await;
+                            return Ok(serde_json::json!({
+                                "ok": true,
+                                "account_id": acc.id,
+                                "account_email": acc.email,
+                                "proxy_name": hop_label,
+                                "ide_router_port": actual_port,
+                                "generation": 0,
+                            }));
+                        }
+                        let proxy = resolve_bound_proxy(&st, &acc)?;
                         let actual_port = b
                             .ensure_ide_router_running(settings.ide_router_port)
                             .await?;
@@ -1344,7 +1510,7 @@ fn spawn_auto_switch_monitor(
                     let proxies = store.list_proxies().unwrap_or_default();
                     let (keyring_email, _) = detect_active_system_state(&settings);
                     let current_email = probe.email.as_deref().or(keyring_email.as_deref());
-                    let candidates = rank_auto_switch_candidates_with_order(
+                    let candidates = rank_auto_switch_candidates_with_egress(
                         &accounts,
                         &proxies,
                         None,
@@ -1356,6 +1522,8 @@ fn spawn_auto_switch_monitor(
                         trigger_pct,
                         &settings.auto_switch_order,
                         settings.auto_switch_fallback_pool,
+                        settings.proxy_egress_enabled,
+                        &settings.default_local_hop,
                         now,
                     );
                     let Some(best) = candidates.into_iter().next() else {
@@ -1650,12 +1818,16 @@ async fn run_backend_loop(
         }
     }
 
-    // 启动即同步所有已启用出口端口、热加载分流策略并将 IDE 动态路由口 (18921) 对齐至当前激活账号（绝不发起发往 Google 的并发请求）
+    // 启动即加载分流策略：开启账号代理出口时同步所有 :109XX 与 :18921；关闭时仅保持前置分流口（若配了前置代理）并停用 :109XX
     bridge
         .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
         .await;
-    if let Ok(proxies) = store.list_proxies() {
-        let _ = bridge.sync_nodes(&proxies).await;
+    if settings.proxy_egress_enabled {
+        if let Ok(proxies) = store.list_proxies() {
+            let _ = bridge.sync_nodes(&proxies).await;
+        }
+    } else {
+        bridge.stop_node_bridges().await;
     }
     let _ = sync_ide_route_to_active_account(&store, &bridge).await;
 
@@ -1702,7 +1874,7 @@ async fn run_backend_loop(
                 let auto_switch = auto_rt.snapshot(&settings).await;
                 let hop_status = probe_hop_status(&settings.default_local_hop).await;
                 let reg_raw = settings.browser_registry_path.trim().to_string();
-                let router_port = settings.ide_router_port;
+                let settings_for_runtime = settings.clone();
                 let data_dir_for_acp = store.data_dir().to_path_buf();
                 let (browser_registry, ide_runtime, running_browser_profiles, acp_live_sessions) =
                     tokio::task::spawn_blocking(move || {
@@ -1711,7 +1883,10 @@ async fn run_backend_loop(
                         } else {
                             detect_browser_registry(&PathBuf::from(&reg_raw))
                         };
-                        let runtime = inspect_ide_runtime(SwitchTarget::Classic, router_port);
+                        let runtime = inspect_ide_runtime_for_settings(
+                            SwitchTarget::Classic,
+                            &settings_for_runtime,
+                        );
                         let running_profiles = list_running_browser_profiles();
                         let acp_sessions = list_live_acp_sessions(&data_dir_for_acp);
                         (reg, runtime, running_profiles, acp_sessions)
@@ -1756,8 +1931,10 @@ async fn run_backend_loop(
                     hop_opt,
                 ) {
                     Ok((added, updated, warns)) => {
-                        if let Ok(proxies) = store.list_proxies() {
-                            let _ = bridge.sync_nodes(&proxies).await;
+                        if settings.proxy_egress_enabled {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                            }
                         }
                         let mut msg = format!(
                             "已同步外部代理台账（{}）：新增 {added}，更新 {updated}",
@@ -1772,8 +1949,10 @@ async fn run_backend_loop(
                         let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
                     }
                 }
-                if let Ok(proxies) = store.list_proxies() {
-                    bridge.refresh_ide_route_from_nodes(&proxies).await;
+                if settings.proxy_egress_enabled {
+                    if let Ok(proxies) = store.list_proxies() {
+                        bridge.refresh_ide_route_from_nodes(&proxies).await;
+                    }
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
@@ -1792,9 +1971,15 @@ async fn run_backend_loop(
                             if let Err(e) = store.upsert_proxy(&node) {
                                 let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
                             } else {
-                                if let Ok(proxies) = store.list_proxies() {
-                                    let _ = bridge.sync_nodes(&proxies).await;
-                                    bridge.refresh_ide_route_from_nodes(&proxies).await;
+                                let egress_on = store
+                                    .load_settings()
+                                    .map(|s| s.proxy_egress_enabled)
+                                    .unwrap_or(true);
+                                if egress_on {
+                                    if let Ok(proxies) = store.list_proxies() {
+                                        let _ = bridge.sync_nodes(&proxies).await;
+                                        bridge.refresh_ide_route_from_nodes(&proxies).await;
+                                    }
                                 }
                                 let _ = evt_tx
                                     .send(BackendEvent::ToastOk(format!(
@@ -1817,6 +2002,23 @@ async fn run_backend_loop(
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
             BackendCmd::SyncBridges => {
+                let settings = store.load_settings().unwrap_or_default();
+                bridge
+                    .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                    .await;
+                if !settings.proxy_egress_enabled {
+                    bridge.stop_node_bridges().await;
+                    let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                    let target_desc =
+                        ProxyTarget::from_hop_setting(&settings.default_local_hop).display_label();
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk(format!(
+                            "代理出口已关闭，已清理所有节点桥接并走 {target_desc}"
+                        )))
+                        .await;
+                    emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+                    continue;
+                }
                 match store.list_proxies() {
                     Ok(proxies) => {
                         let results = bridge.sync_nodes(&proxies).await;
@@ -1851,6 +2053,14 @@ async fn run_backend_loop(
                         bridge
                             .set_ide_split_policy(IdeSplitPolicy::from_settings(&s))
                             .await;
+                        if s.proxy_egress_enabled {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                                bridge.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                        } else {
+                            bridge.stop_node_bridges().await;
+                        }
                         let _ = sync_ide_route_to_active_account(&store, &bridge).await;
                         pt_host.set_enabled(s.ide_enhance_enabled);
                         pt_host.broadcast_settings(store.data_dir(), &s).await;
@@ -1875,12 +2085,131 @@ async fn run_backend_loop(
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
+            BackendCmd::SetProxyEgressEnabled(enabled) => {
+                let mut s = store.load_settings().unwrap_or_default();
+                s.proxy_egress_enabled = enabled;
+                match store.save_settings(&s) {
+                    Ok(()) => {
+                        bridge
+                            .set_ide_split_policy(IdeSplitPolicy::from_settings(&s))
+                            .await;
+                        if enabled {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                                bridge.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                            let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                            let _ = evt_tx
+                                .send(BackendEvent::ToastOk(
+                                    "已开启账号代理出口（已同步节点桥接与独立路由）".into(),
+                                ))
+                                .await;
+                        } else {
+                            bridge.stop_node_bridges().await;
+                            let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                            let hop_desc = ProxyTarget::from_hop_setting(&s.default_local_hop)
+                                .display_label();
+                            let _ = evt_tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "已关闭账号代理出口并清理节点桥接，当前统一走 {hop_desc}（保留现存出站分流设置）"
+                                )))
+                                .await;
+                        }
+                        pt_host.broadcast_settings(store.data_dir(), &s).await;
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                    }
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::ExportAccountsToFile {
+                account_ids,
+                format,
+                scope,
+            } => {
+                let st = store.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<Option<String>> = async {
+                        let all = st.list_accounts()?;
+                        let selected: Vec<AccountRecord> = match account_ids {
+                            Some(ids) => {
+                                let id_set: HashSet<String> = ids.into_iter().collect();
+                                let picked: Vec<AccountRecord> = all
+                                    .into_iter()
+                                    .filter(|a| id_set.contains(&a.id))
+                                    .collect();
+                                filter_accounts_for_export(&picked, scope)
+                            }
+                            None => filter_accounts_for_export(&all, scope),
+                        };
+                        if selected.is_empty() {
+                            anyhow::bail!("没有符合条件的有效账号凭证可导出");
+                        }
+                        let single_email = if selected.len() == 1 {
+                            Some(selected[0].email.clone())
+                        } else {
+                            None
+                        };
+                        let content = serialize_accounts_export(&selected, format)?;
+                        let count = selected.len();
+                        let default_name =
+                            default_export_filename(format, single_email.as_deref());
+                        let (title, filter_label, pattern, ext) = match format {
+                            ExportFormat::Json => (
+                                "导出账号凭证 (JSON)",
+                                "JSON 文件 (*.json)",
+                                "*.json",
+                                "json",
+                            ),
+                            ExportFormat::RefreshTokenText => (
+                                "导出账号凭证 (文本)",
+                                "文本文件 (*.txt)",
+                                "*.txt",
+                                "txt",
+                            ),
+                        };
+                        let picked_path = tokio::task::spawn_blocking(move || {
+                            save_file_dialog(title, &default_name, filter_label, pattern, ext)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let Some(path) = picked_path else {
+                            return Ok(None);
+                        };
+                        write_accounts_export_file(&path, &content)?;
+                        Ok(Some(format!(
+                            "已导出 {count} 个账号凭证（{}）至 {}",
+                            format.as_str().to_uppercase(),
+                            path.display()
+                        )))
+                    }
+                    .await;
+                    match res {
+                        Ok(Some(msg)) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                });
+            }
             BackendCmd::UpsertProxy(node) => {
                 match store.upsert_proxy(&node) {
                     Ok(()) => {
-                        if let Ok(proxies) = store.list_proxies() {
-                            let _ = bridge.sync_nodes(&proxies).await;
-                            bridge.refresh_ide_route_from_nodes(&proxies).await;
+                        let egress_on = store
+                            .load_settings()
+                            .map(|s| s.proxy_egress_enabled)
+                            .unwrap_or(true);
+                        if egress_on {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                                bridge.refresh_ide_route_from_nodes(&proxies).await;
+                            }
                         }
                         let _ = evt_tx
                             .send(BackendEvent::ToastOk(format!(
@@ -1919,9 +2248,17 @@ async fn run_backend_loop(
             BackendCmd::DeleteProxy(pid) => {
                 match store.delete_proxy(&pid) {
                     Ok(()) => {
-                        if let Ok(proxies) = store.list_proxies() {
-                            let _ = bridge.sync_nodes(&proxies).await;
-                            bridge.refresh_ide_route_from_nodes(&proxies).await;
+                        let egress_on = store
+                            .load_settings()
+                            .map(|s| s.proxy_egress_enabled)
+                            .unwrap_or(true);
+                        if egress_on {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                                bridge.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                        } else {
+                            bridge.stop_node(&pid).await;
                         }
                         let _ = evt_tx.send(BackendEvent::ToastOk("已删除出口节点".into())).await;
                     }
@@ -1941,6 +2278,10 @@ async fn run_backend_loop(
                         let _ = tx.send(BackendEvent::ToastErr("出口节点不存在".into())).await;
                         return;
                     };
+                    let egress_on = st
+                        .load_settings()
+                        .map(|s| s.proxy_egress_enabled)
+                        .unwrap_or(true);
                     if let Err(e) = br.ensure_node_running(&node).await {
                         let _ = tx
                             .send(BackendEvent::ToastErr(format!("启动本地桥接失败: {e}")))
@@ -1949,22 +2290,26 @@ async fn run_backend_loop(
                     }
                     let res = probe_node_via_bridge(&node).await;
                     let _ = st.update_proxy_probe(&res);
-                    if let Ok(proxies) = st.list_proxies() {
-                        br.refresh_ide_route_from_nodes(&proxies).await;
+                    if egress_on {
+                        if let Ok(proxies) = st.list_proxies() {
+                            br.refresh_ide_route_from_nodes(&proxies).await;
+                        }
+                    } else {
+                        br.stop_node(&pid).await;
                     }
                     let _ = tx.send(BackendEvent::ProxyProbed(res)).await;
                     emit_state(&st, &br, &art, &tx).await;
                 });
             }
             BackendCmd::ImportProxiesText(raw) => {
-                let hop = store
-                    .load_settings()
-                    .map(|s| s.default_local_hop)
-                    .unwrap_or_default();
+                let settings = store.load_settings().unwrap_or_default();
+                let hop = settings.default_local_hop.clone();
                 match import_proxies_from_text(&store, &raw, Some(&hop)) {
                     Ok((added, skipped, warns)) => {
-                        if let Ok(proxies) = store.list_proxies() {
-                            let _ = bridge.sync_nodes(&proxies).await;
+                        if settings.proxy_egress_enabled {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                            }
                         }
                         let mut msg = format!("出口导入完成：新增 {added}，跳过 {skipped}");
                         if !warns.is_empty() {
@@ -2551,7 +2896,7 @@ async fn run_backend_loop(
             }
             BackendCmd::OpenOAuthInBrowser {
                 proxy_id,
-                local_port,
+                local_port: _,
                 auth_url,
             } => {
                 let st = store.clone();
@@ -2561,39 +2906,51 @@ async fn run_backend_loop(
                 tokio::spawn(async move {
                     let res: Result<String> = async {
                         let settings = st.load_settings()?;
-                        let proxy = st
-                            .get_proxy(&proxy_id)?
-                            .ok_or_else(|| anyhow!("所选出口代理不存在"))?;
-                        let port = if local_port > 0 {
-                            ensure_or_reuse_proxy_port(&br, &proxy).await?
-                        } else {
-                            ensure_or_reuse_proxy_port(&br, &proxy).await?
-                        };
+                        let (browser_target, label, country_code) =
+                            if settings.proxy_egress_enabled && !proxy_id.trim().is_empty() {
+                                let proxy = st
+                                    .get_proxy(&proxy_id)?
+                                    .ok_or_else(|| anyhow!("所选出口代理不存在"))?;
+                                let port = ensure_or_reuse_proxy_port(&br, &proxy).await?;
+                                (
+                                    ProxyTarget::LocalPort(port),
+                                    format!("127.0.0.1:{port} ({})", proxy.name),
+                                    proxy.country_code,
+                                )
+                            } else {
+                                let t = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                                let disp = t.display_label();
+                                (t, disp, None)
+                            };
                         let existing_dir = profile_slot.lock().await.clone();
                         let dir = match existing_dir {
                             Some(d) if d.is_dir() => d,
                             _ => {
-                                let created = create_oauth_profile(&settings, st.data_dir(), &proxy)?;
+                                let created = create_oauth_profile_named(
+                                    &settings,
+                                    st.data_dir(),
+                                    &label,
+                                    country_code.as_deref(),
+                                )?;
                                 *profile_slot.lock().await = Some(created.clone());
                                 created
                             }
                         };
-                        let outcome = launch_camoufox_profile(
+                        let outcome = launch_camoufox_profile_for_target(
                             &settings,
                             st.data_dir(),
                             &dir,
-                            proxy.country_code.as_deref(),
-                            port,
+                            country_code.as_deref(),
+                            &browser_target,
                             Some(&auth_url),
                         )?;
                         let action = if outcome.reused_running {
                             "已在运行中的隔离窗口打开授权页"
                         } else {
-                            "已拉起同出口 Camoufox 隔离浏览器"
+                            "已拉起 Camoufox 隔离浏览器"
                         };
                         Ok(format!(
-                            "{action} · 经 127.0.0.1:{} ({})，授权完成后将自动绑定该窗口",
-                            outcome.local_port, proxy.name
+                            "{action} · 经 {label}，授权完成后将自动绑定该窗口"
                         ))
                     }
                     .await;
@@ -3105,9 +3462,18 @@ async fn run_backend_loop(
                 {
                     Ok((added, updated)) => {
                         let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                        let egress_on = store
+                            .load_settings()
+                            .map(|s| s.proxy_egress_enabled)
+                            .unwrap_or(true);
+                        let hint = if egress_on {
+                            "请为其绑定出口"
+                        } else {
+                            "当前代理出口已关闭，将直接走前置代理"
+                        };
                         let _ = evt_tx
                             .send(BackendEvent::ToastOk(format!(
-                                "已捕获当前系统凭据（新增 {added}，更新 {updated}），请为其绑定出口"
+                                "已捕获当前系统凭据（新增 {added}，更新 {updated}），{hint}"
                             )))
                             .await;
                     }
@@ -3412,9 +3778,11 @@ async fn create_or_reuse_local_proxy_node(
         node
     };
 
-    if let Ok(all_proxies) = store.list_proxies() {
-        let _ = bridge.sync_nodes(&all_proxies).await;
-        bridge.refresh_ide_route_from_nodes(&all_proxies).await;
+    if settings.proxy_egress_enabled {
+        if let Ok(all_proxies) = store.list_proxies() {
+            let _ = bridge.sync_nodes(&all_proxies).await;
+            bridge.refresh_ide_route_from_nodes(&all_proxies).await;
+        }
     }
 
     let mut bound_cnt = 0usize;
@@ -3452,19 +3820,19 @@ pub async fn refresh_single_quota_inner(
     let mut acc = store
         .get_account(account_id)?
         .ok_or_else(|| anyhow::anyhow!("账号不存在"))?;
-    let proxy = resolve_bound_proxy(store, &acc)?;
-    let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
+    let (target, _proxy_opt) = resolve_account_http_target(store, bridge, &settings, &acc).await?;
+    let target_label = target.display_label();
 
-    let (fresh, refreshed) = ensure_fresh_token_via_bridge(&acc.token, port).await?;
+    let (fresh, refreshed) = ensure_fresh_token_via_target(&acc.token, &target).await?;
     if refreshed {
         acc.token = fresh;
         store.upsert_account(&acc)?;
     }
 
-    let (mut snap, pid) = fetch_single_account_quota(
+    let (mut snap, pid) = fetch_single_account_quota_via_target(
         &acc.token.access_token,
         acc.token.project_id.as_deref(),
-        port,
+        &target,
         &settings.hub_user_agent(),
     )
     .await?;
@@ -3519,12 +3887,12 @@ pub async fn refresh_single_quota_inner(
             })
             .unwrap_or_default();
         Ok(format!(
-            "{} [{tier}] 异常 ({badge} · {summary})，经 127.0.0.1:{port} 完成查询{url_hint}",
+            "{} [{tier}] 异常 ({badge} · {summary})，经 {target_label} 完成查询{url_hint}",
             acc.email
         ))
     } else {
         Ok(format!(
-            "{} [{tier}] 额度与数据面验封已刷新（{} 个模型 / {} 配额组，未封禁，经 127.0.0.1:{port}）",
+            "{} [{tier}] 额度与数据面验封已刷新（{} 个模型 / {} 配额组，未封禁，经 {target_label}）",
             acc.email,
             snap.models.len(),
             snap.quota_groups.len()
@@ -3669,7 +4037,7 @@ async fn run_staggered_quota_refresh_pass(
         }
 
         match refresh_single_quota_light_with_diff(store, bridge, &aid).await {
-            Ok((email, proxy_id, port, alert_opt)) => {
+            Ok((email, proxy_id_opt, port_opt, alert_opt)) => {
                 ok_cnt += 1;
                 backoff.lock().await.remove(&aid);
                 if let Some(alert) = alert_opt {
@@ -3678,8 +4046,8 @@ async fn run_staggered_quota_refresh_pass(
                         &aid,
                         &email,
                         "auto-check",
-                        Some(&proxy_id),
-                        Some(port),
+                        proxy_id_opt.as_deref(),
+                        port_opt,
                         !alert.severe,
                         &alert.summary,
                     );
@@ -3731,25 +4099,24 @@ async fn refresh_single_quota_light_with_diff(
     store: &Store,
     bridge: &BridgeManager,
     account_id: &str,
-) -> Result<(String, String, u16, Option<StatusChangeAlert>)> {
+) -> Result<(String, Option<String>, Option<u16>, Option<StatusChangeAlert>)> {
     let settings = store.load_settings()?;
     let mut acc = store
         .get_account(account_id)?
         .ok_or_else(|| anyhow!("账号不存在"))?;
-    let proxy = resolve_bound_proxy(store, &acc)?;
-    let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
+    let (target, proxy_opt) = resolve_account_http_target(store, bridge, &settings, &acc).await?;
 
-    let (fresh, refreshed) = ensure_fresh_token_via_bridge(&acc.token, port).await?;
+    let (fresh, refreshed) = ensure_fresh_token_via_target(&acc.token, &target).await?;
     if refreshed {
         acc.token = fresh;
         store.upsert_account(&acc)?;
     }
 
     let old_quota = acc.quota.clone();
-    let (mut snap, pid) = fetch_single_account_quota_light(
+    let (mut snap, pid) = fetch_single_account_quota_light_via_target(
         &acc.token.access_token,
         acc.token.project_id.as_deref(),
-        port,
+        &target,
         &settings.hub_user_agent(),
     )
     .await?;
@@ -3788,7 +4155,11 @@ async fn refresh_single_quota_light_with_diff(
     store.upsert_account(&acc)?;
     store.save_quota_snapshot(&acc.id, &snap)?;
 
-    Ok((acc.email, proxy.id, port, alert))
+    let port_opt = match target {
+        ProxyTarget::LocalPort(p) => Some(p),
+        _ => None,
+    };
+    Ok((acc.email, proxy_opt.map(|p| p.id), port_opt, alert))
 }
 
 pub async fn probe_single_ban_inner(
@@ -3800,19 +4171,19 @@ pub async fn probe_single_ban_inner(
     let mut acc = store
         .get_account(account_id)?
         .ok_or_else(|| anyhow::anyhow!("账号不存在"))?;
-    let proxy = resolve_bound_proxy(store, &acc)?;
-    let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
+    let (target, _proxy_opt) = resolve_account_http_target(store, bridge, &settings, &acc).await?;
+    let target_label = target.display_label();
 
-    let (fresh, refreshed) = ensure_fresh_token_via_bridge(&acc.token, port).await?;
+    let (fresh, refreshed) = ensure_fresh_token_via_target(&acc.token, &target).await?;
     if refreshed {
         acc.token = fresh;
         store.upsert_account(&acc)?;
     }
 
-    let outcome = probe_single_account_ban(
+    let outcome = probe_single_account_ban_via_target(
         &acc.token.access_token,
         acc.token.project_id.as_deref(),
-        port,
+        &target,
         &settings.hub_user_agent(),
     )
     .await?;
@@ -3831,7 +4202,7 @@ pub async fn probe_single_ban_inner(
                 snap.ineligible_reason_message = None;
                 snap.forbidden_reason = None;
             }
-            format!("{} 推理探活通过（未封禁，经 127.0.0.1:{port}）", acc.email)
+            format!("{} 推理探活通过（未封禁，经 {target_label}）", acc.email)
         }
         BanProbeResult::ValidationRequired(url) => {
             snap.ban_probe_status = Some("validation".into());
@@ -3880,9 +4251,28 @@ pub async fn open_account_browser_inner(
     let acc = store
         .get_account(account_id)?
         .ok_or_else(|| anyhow!("账号不存在"))?;
-    let proxy = resolve_bound_proxy(store, &acc)?;
-    let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
-    let outcome = launch_account_browser(store, &settings, &acc, &proxy, port, url)?;
+    let (http_target, proxy_opt) =
+        resolve_account_http_target(store, bridge, &settings, &acc).await?;
+    let browser_target = if proxy_opt.is_some() {
+        http_target.clone()
+    } else if !settings.default_local_hop.trim().is_empty()
+        && crate::bridge::check_local_port_open("127.0.0.1", settings.ide_router_port, 120)
+            .await
+            .is_some()
+    {
+        ProxyTarget::LocalPort(settings.ide_router_port)
+    } else {
+        http_target.clone()
+    };
+    let outcome = launch_account_browser_for_target(
+        store,
+        &settings,
+        &acc,
+        proxy_opt.as_ref(),
+        &browser_target,
+        url,
+        None,
+    )?;
     let action = if outcome.reused_running {
         "已复用运行中窗口"
     } else if outcome.created_profile {
@@ -3890,10 +4280,12 @@ pub async fn open_account_browser_inner(
     } else {
         "已拉起隔离窗口"
     };
-    Ok(format!(
-        "{action} {} -> 127.0.0.1:{} ({})",
-        acc.email, outcome.local_port, proxy.name
-    ))
+    let route_desc = if let Some(ref proxy) = proxy_opt {
+        format!("127.0.0.1:{} ({})", outcome.local_port, proxy.name)
+    } else {
+        http_target.display_label()
+    };
+    Ok(format!("{action} {} -> {route_desc}", acc.email))
 }
 
 /// 优先选择可用的本地 HTTP 代理供下载组件或可选 `cloudflared` 隧道出站复用。
@@ -3928,7 +4320,7 @@ async fn resolve_preferred_tunnel_http_proxy(
     None
 }
 
-/// 为指定账号经专属 `:109XX` 出口（含 Google TLS 连通预检）拉起预挂载 Gemini Bridge 扩展的隔离 Camoufox 直达 `gemini.google.com/app`。
+/// 为指定账号经专属出口（或关闭代理出口时的前置代理/直连，含 Google TLS 连通预检）拉起预挂载 Gemini Bridge 扩展的隔离 Camoufox 直达 `gemini.google.com/app`。
 pub async fn open_account_gemini_bridge_web_inner(
     store: &Store,
     bridge: &BridgeManager,
@@ -3941,40 +4333,61 @@ pub async fn open_account_gemini_bridge_web_inner(
     let acc = store
         .get_account(account_id)?
         .ok_or_else(|| anyhow!("账号不存在"))?;
-    let proxy = resolve_bound_proxy(store, &acc)?;
-    let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
+    let (http_target, proxy_opt) =
+        resolve_account_http_target(store, bridge, &settings, &acc).await?;
 
-    // Fail-Closed 预检该出口到 Google API 的真实 TLS 可达性，防止打开黑洞窗口触发重连异常
-    if let Err(e) = preflight_google_api_via_port(port, DEFAULT_PREFLIGHT_TIMEOUT_SECS).await {
-        let now = chrono::Utc::now().timestamp();
-        let err_msg = format!("出口预检失败: {e}");
-        let _ = store.update_proxy_probe(&ProbeResult {
-            proxy_id: proxy.id.clone(),
-            local_port: port,
-            ok: false,
-            egress_ip: proxy.last_egress_ip.clone(),
-            latency_ms: None,
-            hk_redirected: proxy.hk_redirected,
-            google_oauth_ok: false,
-            socks5_ok: None,
-            detail: err_msg,
-            checked_at: now,
-        });
+    // 预检出站目标到 Google API 的真实 TLS 可达性，防止打开黑洞窗口触发重连异常
+    if let Err(e) =
+        preflight_google_api_for_target(&http_target, DEFAULT_PREFLIGHT_TIMEOUT_SECS).await
+    {
+        if let Some(ref proxy) = proxy_opt {
+            let port = proxy.effective_port();
+            let now = chrono::Utc::now().timestamp();
+            let err_msg = format!("出口预检失败: {e}");
+            let _ = store.update_proxy_probe(&ProbeResult {
+                proxy_id: proxy.id.clone(),
+                local_port: port,
+                ok: false,
+                egress_ip: proxy.last_egress_ip.clone(),
+                latency_ms: None,
+                hk_redirected: proxy.hk_redirected,
+                google_oauth_ok: false,
+                socks5_ok: None,
+                detail: err_msg,
+                checked_at: now,
+            });
+            anyhow::bail!(
+                "已拦截打开隔离窗口：账号 {} 绑定的出口「{}」(127.0.0.1:{port}) 无法完成 Google TLS 握手（{e}）。请更换节点或改绑健康出口后再打开，以免触发 Google 异常会话风控",
+                acc.email,
+                proxy.name
+            );
+        }
         anyhow::bail!(
-            "已拦截打开隔离窗口：账号 {} 绑定的出口「{}」(127.0.0.1:{port}) 无法完成 Google TLS 握手（{e}）。请更换节点或改绑健康出口后再打开，以免触发 Google 异常会话风控",
-            acc.email,
-            proxy.name
+            "已拦截打开隔离窗口：当前出站链路（{}）无法完成 Google TLS 握手（{e}）。请检查前置代理或本机网络状态后重试",
+            http_target.display_label()
         );
     }
 
-    let outcome = launch_account_browser_with_addons(
+    let browser_target = if proxy_opt.is_some() {
+        http_target.clone()
+    } else if !settings.default_local_hop.trim().is_empty()
+        && crate::bridge::check_local_port_open("127.0.0.1", settings.ide_router_port, 120)
+            .await
+            .is_some()
+    {
+        ProxyTarget::LocalPort(settings.ide_router_port)
+    } else {
+        http_target.clone()
+    };
+
+    let outcome = launch_account_browser_for_target(
         store,
         &settings,
         &acc,
-        &proxy,
-        port,
+        proxy_opt.as_ref(),
+        &browser_target,
         Some(GEMINI_WEB_APP_URL),
-        std::slice::from_ref(&addon_dir),
+        Some(std::slice::from_ref(&addon_dir)),
     )?;
     let action = if outcome.reused_running {
         "已在运行中隔离窗口新开 Gemini 标签页"
@@ -3983,10 +4396,12 @@ pub async fn open_account_gemini_bridge_web_inner(
     } else {
         "已挂载 Bridge 扩展并拉起同出口隔离窗口"
     };
-    Ok(format!(
-        "{action}：{} -> 127.0.0.1:{} ({})",
-        acc.email, outcome.local_port, proxy.name
-    ))
+    let route_desc = if let Some(ref proxy) = proxy_opt {
+        format!("127.0.0.1:{} ({})", outcome.local_port, proxy.name)
+    } else {
+        http_target.display_label()
+    };
+    Ok(format!("{action}：{} -> {route_desc}", acc.email))
 }
 
 /// 一键过验证闭环：先经专属桥接刷新最新未过期 `validation_url`，再拉起同出口 Camoufox 打开。
@@ -4016,7 +4431,7 @@ pub async fn verify_account_in_browser_inner(
     }
 }
 
-/// 纯 Refresh Token 直录：经所选代理端口自动换票、反查邮箱、绑出口并刷新首轮配额。
+/// 纯 Refresh Token 直录：经所选代理端口（或关闭代理出口时的前置代理/直连）自动换票、反查邮箱并刷新首轮配额。
 pub async fn import_refresh_token_via_proxy_inner(
     store: &Store,
     bridge: &BridgeManager,
@@ -4024,23 +4439,33 @@ pub async fn import_refresh_token_via_proxy_inner(
     raw_input: &str,
     evt_tx: Option<&Sender<BackendEvent>>,
 ) -> Result<String> {
+    let settings = store.load_settings().unwrap_or_default();
     let rt = extract_refresh_token_input(raw_input)?;
-    let proxy = store
-        .get_proxy(proxy_id)?
-        .ok_or_else(|| anyhow!("所选出口代理不存在"))?;
-    if !proxy.enabled {
-        anyhow::bail!("所选出口 {} 已被禁用", proxy.name);
-    }
-    if proxy.hk_redirected == Some(true) {
-        anyhow::bail!("所选出口 {} 已送中，禁止用于凭证导入", proxy.name);
-    }
 
-    let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
+    let (target, proxy_opt, route_label) =
+        if settings.proxy_egress_enabled || !proxy_id.trim().is_empty() {
+            let proxy = store
+                .get_proxy(proxy_id)?
+                .ok_or_else(|| anyhow!("所选出口代理不存在"))?;
+            if !proxy.enabled {
+                anyhow::bail!("所选出口 {} 已被禁用", proxy.name);
+            }
+            if proxy.hk_redirected == Some(true) {
+                anyhow::bail!("所选出口 {} 已送中，禁止用于凭证导入", proxy.name);
+            }
+            let port = ensure_or_reuse_proxy_port(bridge, &proxy).await?;
+            let label = format!("127.0.0.1:{port} ({})", proxy.name);
+            (ProxyTarget::LocalPort(port), Some(proxy), label)
+        } else {
+            let t = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+            let label = t.display_label();
+            (t, None, label)
+        };
+
     if let Some(tx) = evt_tx {
         let _ = tx
             .send(BackendEvent::OAuthProgress(format!(
-                "正在经 127.0.0.1:{port} ({}) 验证 refresh_token 并换取令牌...",
-                proxy.name
+                "正在经 {route_label} 验证 refresh_token 并换取令牌..."
             )))
             .await;
     }
@@ -4053,22 +4478,25 @@ pub async fn import_refresh_token_via_proxy_inner(
         project_id: None,
         oauth_client_key: None,
     };
-    let fresh = refresh_access_token_via_bridge(&seed, port).await?;
+    let fresh = refresh_access_token_via_target(&seed, &target).await?;
 
     if let Some(tx) = evt_tx {
         let _ = tx
             .send(BackendEvent::OAuthProgress(format!(
-                "令牌有效，正在经 127.0.0.1:{port} 自动识别邮箱与档位..."
+                "令牌有效，正在经 {route_label} 自动识别邮箱与档位..."
             )))
             .await;
     }
-    let userinfo = fetch_userinfo_via_bridge(&fresh.access_token, port).await?;
+    let userinfo = fetch_userinfo_via_target(&fresh.access_token, &target).await?;
     let now = chrono::Utc::now().timestamp();
+    let bound_pid = proxy_opt.as_ref().map(|p| p.id.clone());
 
     let acc_id = if let Some(mut existing) = store.find_account_by_email(&userinfo.email)? {
         existing.token = fresh;
         existing.name = userinfo.display_name().or(existing.name);
-        existing.bound_proxy_id = Some(proxy.id.clone());
+        if bound_pid.is_some() {
+            existing.bound_proxy_id = bound_pid.clone();
+        }
         existing.disabled = false;
         existing.disabled_reason = None;
         store.upsert_account(&existing)?;
@@ -4080,7 +4508,7 @@ pub async fn import_refresh_token_via_proxy_inner(
             email: userinfo.email.clone(),
             name: userinfo.display_name(),
             token: fresh,
-            bound_proxy_id: Some(proxy.id.clone()),
+            bound_proxy_id: bound_pid,
             browser_profile_dir: None,
             device_profile: DeviceProfile::generate(),
             quota: None,
@@ -4106,7 +4534,11 @@ pub async fn import_refresh_token_via_proxy_inner(
         Err(_) => String::new(),
     };
 
-    Ok(format!("{}{tier_note} ({})", userinfo.email, proxy.name))
+    let suffix = proxy_opt
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or(route_label);
+    Ok(format!("{}{tier_note} ({suffix})", userinfo.email))
 }
 
 async fn run_oauth_task(
@@ -4118,18 +4550,28 @@ async fn run_oauth_task(
     cancel_slot: &Arc<tokio::sync::Mutex<Option<watch::Sender<bool>>>>,
     profile_slot: &Arc<tokio::sync::Mutex<Option<PathBuf>>>,
 ) -> Result<String> {
-    // 1. 校验所选出口未禁用、未送中，并拉起本地桥接端口（允许多号共用同一出口）
-    let proxy = store
-        .get_proxy(proxy_id)?
-        .ok_or_else(|| anyhow::anyhow!("所选出口代理不存在"))?;
-    if !proxy.enabled {
-        anyhow::bail!("所选出口 {} 已被禁用", proxy.name);
-    }
-    if proxy.hk_redirected == Some(true) {
-        anyhow::bail!("所选出口 {} 已送中，禁止用于 OAuth 授权", proxy.name);
-    }
+    let settings = store.load_settings().unwrap_or_default();
 
-    let local_port = bridge.ensure_node_running(&proxy).await?;
+    // 1. 解析 OAuth 出站目标：开启代理出口时校验所选节点并拉起桥接；关闭代理出口时直接走前置代理/直连
+    let (target, proxy_opt, local_port, route_label) =
+        if settings.proxy_egress_enabled || !proxy_id.trim().is_empty() {
+            let proxy = store
+                .get_proxy(proxy_id)?
+                .ok_or_else(|| anyhow::anyhow!("所选出口代理不存在"))?;
+            if !proxy.enabled {
+                anyhow::bail!("所选出口 {} 已被禁用", proxy.name);
+            }
+            if proxy.hk_redirected == Some(true) {
+                anyhow::bail!("所选出口 {} 已送中，禁止用于 OAuth 授权", proxy.name);
+            }
+            let port = bridge.ensure_node_running(&proxy).await?;
+            let label = format!("127.0.0.1:{port} ({})", proxy.name);
+            (ProxyTarget::LocalPort(port), Some(proxy), port, label)
+        } else {
+            let t = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+            let label = t.display_label();
+            (t, None, 0u16, label)
+        };
 
     // 2. 启动双栈回调服务
     let flow = prepare_oauth_flow(client_key).await?;
@@ -4147,7 +4589,10 @@ async fn run_oauth_task(
 
     let _ = evt_tx
         .send(BackendEvent::OAuthReady {
-            proxy_id: proxy.id.clone(),
+            proxy_id: proxy_opt
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_default(),
             local_port,
             auth_url,
         })
@@ -4156,30 +4601,31 @@ async fn run_oauth_task(
     let code = flow.wait_for_code().await?;
     let _ = evt_tx
         .send(BackendEvent::OAuthProgress(format!(
-            "已收到授权码，正在经专属端口 127.0.0.1:{local_port} 换取令牌..."
+            "已收到授权码，正在经 {route_label} 换取令牌..."
         )))
         .await;
 
-    let token = exchange_code_via_bridge(&code, &redirect_uri, Some(resolved_client_key), local_port).await?;
+    let token = exchange_code_via_target(&code, &redirect_uri, Some(resolved_client_key), &target).await?;
     let _ = evt_tx
         .send(BackendEvent::OAuthProgress(format!(
-            "令牌换取成功，正在经 127.0.0.1:{local_port} 拉取账号信息..."
+            "令牌换取成功，正在经 {route_label} 拉取账号信息..."
         )))
         .await;
 
-    let userinfo = fetch_userinfo_via_bridge(&token.access_token, local_port).await?;
+    let userinfo = fetch_userinfo_via_target(&token.access_token, &target).await?;
     let now = chrono::Utc::now().timestamp();
     let oauth_profile = profile_slot
         .lock()
         .await
         .take()
         .map(|p| p.display().to_string());
+    let bound_pid = proxy_opt.as_ref().map(|p| p.id.clone());
 
     if let Some(mut existing) = store.find_account_by_email(&userinfo.email)? {
         existing.token = token;
         existing.name = userinfo.display_name().or(existing.name);
-        if existing.bound_proxy_id.is_none() {
-            existing.bound_proxy_id = Some(proxy.id.clone());
+        if existing.bound_proxy_id.is_none() && bound_pid.is_some() {
+            existing.bound_proxy_id = bound_pid;
         }
         if existing.browser_profile_dir.is_none() {
             existing.browser_profile_dir = oauth_profile;
@@ -4194,7 +4640,7 @@ async fn run_oauth_task(
             email: userinfo.email.clone(),
             name: userinfo.display_name(),
             token,
-            bound_proxy_id: Some(proxy.id.clone()),
+            bound_proxy_id: bound_pid,
             browser_profile_dir: oauth_profile,
             device_profile: DeviceProfile::generate(),
             quota: None,

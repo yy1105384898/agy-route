@@ -1,19 +1,22 @@
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::bridge::BridgeManager;
-use crate::bridge::probe::{DEFAULT_PREFLIGHT_TIMEOUT_SECS, preflight_google_api_via_port};
+use crate::bridge::probe::{
+    DEFAULT_PREFLIGHT_TIMEOUT_SECS, ProxyTarget, preflight_google_api_for_target,
+};
+use crate::bridge::split::IdeSplitPolicy;
 use crate::core::fingerprint::{
     clean_electron_tracking_state, clear_credential_user_scope, ensure_baseline_backup,
     sync_app_storage_onboarding, write_agy_installation_id, write_desktop_device_profile,
 };
 use crate::core::keyring_win::{sync_file_credentials, write_and_verify_system_keyring};
 use crate::core::models::{AccountRecord, AppSettings, ProxyNode, SwitchTarget};
-use crate::core::oauth::{ensure_fresh_token_via_bridge, is_gcp_enterprise_client};
+use crate::core::oauth::{ensure_fresh_token_via_target, is_gcp_enterprise_client};
 use crate::core::process::{
-    close_desktop_processes, launch_agy_terminal_window, launch_desktop_with_proxy,
-    list_running_agy_pids, list_running_desktop_pids,
+    close_desktop_processes, launch_agy_terminal_window_with_proxy,
+    launch_desktop_with_optional_proxy_args, list_running_agy_pids, list_running_desktop_pids,
 };
-use crate::core::quota::check_ide_eligibility;
+use crate::core::quota::check_ide_eligibility_via_target;
 use crate::core::storage::Store;
 use crate::core::vscdb::inject_vscdb_for_target;
 
@@ -74,15 +77,38 @@ pub async fn perform_account_switch(
         );
     }
 
-    let proxy = resolve_bound_proxy(store, &account)?;
-    let local_port = if crate::bridge::check_local_port_open("127.0.0.1", proxy.effective_port(), 150)
-        .await
-        .is_some()
-    {
-        proxy.effective_port()
+    // 解析出站路径：开启代理出口时强制绑定并确保节点端口在线；关闭代理出口时清理账号代理层，改走前置代理或本机直连
+    let (bound_proxy, http_target, local_port, proxy_name, proxy_id_opt): (
+        Option<ProxyNode>,
+        ProxyTarget,
+        u16,
+        String,
+        Option<String>,
+    ) = if settings.proxy_egress_enabled {
+        let proxy = resolve_bound_proxy(store, &account)?;
+        let port = if crate::bridge::check_local_port_open("127.0.0.1", proxy.effective_port(), 150)
+            .await
+            .is_some()
+        {
+            proxy.effective_port()
+        } else {
+            bridge.ensure_node_running(&proxy).await?
+        };
+        let pname = proxy.name.clone();
+        let pid = proxy.id.clone();
+        (
+            Some(proxy),
+            ProxyTarget::LocalPort(port),
+            port,
+            pname,
+            Some(pid),
+        )
     } else {
-        bridge.ensure_node_running(&proxy).await?
+        let target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+        let label = target.display_label();
+        (None, target, 0, label, None)
     };
+    let logged_port = (local_port > 0).then_some(local_port);
 
     // 门禁：若存在运行中的 agy.exe 进程，防止旧 CLI 退出时回写覆盖 Keyring
     let mut warning = None;
@@ -101,7 +127,7 @@ pub async fn perform_account_switch(
     }
 
     // 桌面端 / Antigravity IDE 切号前先执行轻量出口预检（Fail-Closed）：
-    // 在不动当前 :18921 动态路由与运行窗口的前提下，验证目标账号专属出口可完成到 Google API 的真实 TLS 握手，
+    // 在不动当前 :18921 动态路由与运行窗口的前提下，验证目标出站路径可完成到 Google API 的真实 TLS 握手，
     // 防止旧 Token 尚未过期且 check_ide_eligibility 网络超时被静默跳过时，把正常窗口切入故障出口。
     let app_label = if opts.target == SwitchTarget::Ide {
         "Antigravity IDE"
@@ -111,33 +137,44 @@ pub async fn perform_account_switch(
     if matches!(opts.target, SwitchTarget::Classic | SwitchTarget::Ide) && !opts.force_if_agy_running
     {
         let checked_at = chrono::Utc::now().timestamp();
-        match preflight_google_api_via_port(local_port, DEFAULT_PREFLIGHT_TIMEOUT_SECS).await {
+        match preflight_google_api_for_target(&http_target, DEFAULT_PREFLIGHT_TIMEOUT_SECS).await {
             Ok(latency_ms) => {
-                let _ = store.update_proxy_preflight_status(
-                    &proxy.id,
-                    Some(latency_ms),
-                    None,
-                    checked_at,
-                );
+                if let Some(ref proxy) = bound_proxy {
+                    let _ = store.update_proxy_preflight_status(
+                        &proxy.id,
+                        Some(latency_ms),
+                        None,
+                        checked_at,
+                    );
+                }
             }
             Err(e) => {
-                let node_err = format!("Google API 预检失败: {e}");
-                let _ = store.update_proxy_preflight_status(
-                    &proxy.id,
-                    None,
-                    Some(&node_err),
-                    checked_at,
-                );
-                let err_msg = format!(
-                    "已拦截切 {app_label}（保留当前窗口与凭据未改动）：{} 绑定的出口「{}」(:{local_port}) 无法连通 Google API（{e}）。请在代理工具切换可用节点或在「代理桥」改绑健康出口后重试",
-                    account.email, proxy.name
-                );
+                if let Some(ref proxy) = bound_proxy {
+                    let node_err = format!("Google API 预检失败: {e}");
+                    let _ = store.update_proxy_preflight_status(
+                        &proxy.id,
+                        None,
+                        Some(&node_err),
+                        checked_at,
+                    );
+                }
+                let err_msg = if let Some(ref proxy) = bound_proxy {
+                    format!(
+                        "已拦截切 {app_label}（保留当前窗口与凭据未改动）：{} 绑定的出口「{}」(:{local_port}) 无法连通 Google API（{e}）。请在代理工具切换可用节点或在「代理桥」改绑健康出口后重试",
+                        account.email, proxy.name
+                    )
+                } else {
+                    format!(
+                        "已拦截切 {app_label}（保留当前窗口与凭据未改动）：经 {} 无法连通 Google API（{e}）。请检查前置代理或网络连通性后重试",
+                        proxy_name
+                    )
+                };
                 let _ = store.record_switch_event(
                     &account.id,
                     &account.email,
                     opts.target.as_str(),
-                    Some(&proxy.id),
-                    Some(local_port),
+                    proxy_id_opt.as_deref(),
+                    logged_port,
                     false,
                     &err_msg,
                 );
@@ -146,17 +183,17 @@ pub async fn perform_account_switch(
         }
     }
 
-    // 经专属代理确保 access_token 有效
+    // 经当前出站路径确保 access_token 有效
     let (fresh_token, token_refreshed) =
-        match ensure_fresh_token_via_bridge(&account.token, local_port).await {
+        match ensure_fresh_token_via_target(&account.token, &http_target).await {
             Ok(v) => v,
             Err(e) => {
                 let _ = store.record_switch_event(
                     &account.id,
                     &account.email,
                     opts.target.as_str(),
-                    Some(&proxy.id),
-                    Some(local_port),
+                    proxy_id_opt.as_deref(),
+                    logged_port,
                     false,
                     &format!("令牌刷新失败: {e}"),
                 );
@@ -169,11 +206,11 @@ pub async fn perform_account_switch(
         store.upsert_account(&account)?;
     }
 
-    // 切号前实时做一次 loadCodeAssist + 数据面 generateContent 资格与验封门禁（在关闭旧 IDE 之前拦截，避免切入被封禁或卡登录页的账号）
+    // 切号前实时做一次 loadCodeAssist 资格门禁（在关闭旧 IDE 之前拦截，避免切入被封禁或卡登录页的账号）
     if !opts.force_if_agy_running {
-        if let Ok(elig) = check_ide_eligibility(
+        if let Ok(elig) = check_ide_eligibility_via_target(
             &account.token.access_token,
-            local_port,
+            &http_target,
             &settings.hub_user_agent(),
         )
         .await
@@ -260,8 +297,8 @@ pub async fn perform_account_switch(
                             &account.id,
                             &account.email,
                             opts.target.as_str(),
-                            Some(&proxy.id),
-                            Some(local_port),
+                            proxy_id_opt.as_deref(),
+                            logged_port,
                             false,
                             &err_msg,
                         );
@@ -299,8 +336,8 @@ pub async fn perform_account_switch(
                 &account.id,
                 &account.email,
                 opts.target.as_str(),
-                Some(&proxy.id),
-                Some(local_port),
+                proxy_id_opt.as_deref(),
+                logged_port,
                 false,
                 &format!("关闭旧桌面进程失败: {e}"),
             );
@@ -308,63 +345,92 @@ pub async fn perform_account_switch(
         }
     }
 
-    // 原子更新 IDE 动态路由端口指向（如果处于守护上下文或切换桌面端，瞬断旧账号残留 TCP 连接）
+    // 原子更新 IDE 动态路由端口指向：
+    // - 开启代理出口：确保 :18921 绑定至当前账号出口节点并瞬断旧连接；
+    // - 关闭代理出口：清空账号节点绑定；若配置了前置代理（如 Clash 127.0.0.1:7890），保持 :18921 走现存前置/直连分流设置；若前置为空则无代理直连启动。
     let mut ide_router_port = None;
-    if matches!(opts.target, SwitchTarget::Classic | SwitchTarget::Ide) {
-        let router_port = if bridge.has_local_ide_router(settings.ide_router_port).await {
-            bridge
-                .set_ide_route(&account.id, &account.email, proxy.clone())
-                .await?;
-            settings.ide_router_port
-        } else if crate::bridge::check_local_port_open(
-            "127.0.0.1",
-            settings.ide_router_port,
-            120,
-        )
-        .await
-        .is_some()
-        {
-            // :18921 正由外部托盘守护托管：必须同步通知守护切换并核对返回邮箱，失败则 Fail-Closed 中止防串号
-            let body = serde_json::json!({ "account_id": account.id }).to_string();
-            let ctrl_port = settings.control_port;
-            let (status, resp_body) = tokio::task::spawn_blocking(move || {
-                crate::cli::daemon_http_request(ctrl_port, "POST", "/api/ide/route", Some(&body), 8)
-            })
+    if let Some(ref proxy) = bound_proxy {
+        if matches!(opts.target, SwitchTarget::Classic | SwitchTarget::Ide) {
+            let router_port = if bridge.has_local_ide_router(settings.ide_router_port).await {
+                bridge
+                    .set_ide_route(&account.id, &account.email, proxy.clone())
+                    .await?;
+                settings.ide_router_port
+            } else if crate::bridge::check_local_port_open(
+                "127.0.0.1",
+                settings.ide_router_port,
+                120,
+            )
             .await
-            .context("同步外部守护 IDE 路由任务异常")??;
-            let parsed: serde_json::Value =
-                serde_json::from_str(&resp_body).unwrap_or_else(|_| serde_json::json!({}));
-            let matched = status == 200
-                && parsed["ok"].as_bool() == Some(true)
-                && parsed["account_email"]
-                    .as_str()
-                    .is_some_and(|em| em.eq_ignore_ascii_case(&account.email));
-            if !matched {
-                let err_msg = parsed["error"]
-                    .as_str()
-                    .unwrap_or("外部守护未能确认更新 IDE 动态路由");
-                bail!(
-                    "Fail-Closed 阻断切号：外部守护托管的 127.0.0.1:{} 路由同步失败 (HTTP {status}: {err_msg})，已阻止新号走旧号出口",
-                    settings.ide_router_port
-                );
-            }
-            settings.ide_router_port
-        } else {
-            let actual = bridge
-                .ensure_ide_router_running(settings.ide_router_port)
-                .await?;
-            bridge
+            .is_some()
+            {
+                // :18921 正由外部托盘守护托管：必须同步通知守护切换并核对返回邮箱，失败则 Fail-Closed 中止防串号
+                let body = serde_json::json!({ "account_id": account.id }).to_string();
+                let ctrl_port = settings.control_port;
+                let (status, resp_body) = tokio::task::spawn_blocking(move || {
+                    crate::cli::daemon_http_request(ctrl_port, "POST", "/api/ide/route", Some(&body), 8)
+                })
+                .await
+                .context("同步外部守护 IDE 路由任务异常")??;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&resp_body).unwrap_or_else(|_| serde_json::json!({}));
+                let matched = status == 200
+                    && parsed["ok"].as_bool() == Some(true)
+                    && parsed["account_email"]
+                        .as_str()
+                        .is_some_and(|em| em.eq_ignore_ascii_case(&account.email));
+                if !matched {
+                    let err_msg = parsed["error"]
+                        .as_str()
+                        .unwrap_or("外部守护未能确认更新 IDE 动态路由");
+                    bail!(
+                        "Fail-Closed 阻断切号：外部守护托管的 127.0.0.1:{} 路由同步失败 (HTTP {status}: {err_msg})，已阻止新号走旧号出口",
+                        settings.ide_router_port
+                    );
+                }
+                settings.ide_router_port
+            } else {
+                let actual = bridge
+                    .ensure_ide_router_running(settings.ide_router_port)
+                    .await?;
+                bridge
+                    .set_ide_route(&account.id, &account.email, proxy.clone())
+                    .await?;
+                actual
+            };
+            ide_router_port = Some(router_port);
+        } else if list_running_desktop_pids(SwitchTarget::Classic).is_empty()
+            && bridge.has_local_ide_router(settings.ide_router_port).await
+        {
+            let _ = bridge
                 .set_ide_route(&account.id, &account.email, proxy.clone())
-                .await?;
-            actual
-        };
-        ide_router_port = Some(router_port);
-    } else if list_running_desktop_pids(SwitchTarget::Classic).is_empty()
-        && bridge.has_local_ide_router(settings.ide_router_port).await
-    {
-        let _ = bridge
-            .set_ide_route(&account.id, &account.email, proxy.clone())
+                .await;
+        }
+    } else {
+        bridge
+            .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
             .await;
+        bridge.clear_ide_route().await;
+        if matches!(opts.target, SwitchTarget::Classic | SwitchTarget::Ide)
+            && !settings.default_local_hop.trim().is_empty()
+        {
+            let router_port = if bridge.has_local_ide_router(settings.ide_router_port).await
+                || crate::bridge::check_local_port_open(
+                    "127.0.0.1",
+                    settings.ide_router_port,
+                    120,
+                )
+                .await
+                .is_some()
+            {
+                settings.ide_router_port
+            } else {
+                bridge
+                    .ensure_ide_router_running(settings.ide_router_port)
+                    .await?
+            };
+            ide_router_port = Some(router_port);
+        }
     }
 
     // 跨进程互斥保护 Keyring 与 cli installation_id 写入，防止与并发 MCP 握手互相覆盖
@@ -385,8 +451,8 @@ pub async fn perform_account_switch(
             &account.id,
             &account.email,
             opts.target.as_str(),
-            Some(&proxy.id),
-            Some(local_port),
+            proxy_id_opt.as_deref(),
+            logged_port,
             false,
             &format!("写入系统凭据失败: {e}"),
         );
@@ -445,23 +511,37 @@ pub async fn perform_account_switch(
     if opts.launch_after_switch {
         match opts.target {
             SwitchTarget::Agy => {
-                launch_agy_terminal_window(&account.email, local_port, opts.agy_continue, &settings)?;
+                let agy_proxy_url = http_target.env_proxy_url();
+                launch_agy_terminal_window_with_proxy(
+                    &account.email,
+                    agy_proxy_url.as_deref(),
+                    opts.agy_continue,
+                    &settings,
+                )?;
                 launched = true;
             }
             SwitchTarget::Classic | SwitchTarget::Ide => {
-                let launch_port = ide_router_port.unwrap_or(settings.ide_router_port);
-                launch_desktop_with_proxy(opts.target, launch_port, &settings)?;
+                let launch_port = if bound_proxy.is_some() {
+                    Some(ide_router_port.unwrap_or(settings.ide_router_port))
+                } else {
+                    ide_router_port
+                };
+                launch_desktop_with_optional_proxy_args(opts.target, launch_port, &settings, &[])?;
                 launched = true;
             }
         }
     }
 
     let msg = if let Some(rp) = ide_router_port {
+        let route_desc = if local_port > 0 {
+            format!("动态路由 127.0.0.1:{rp} -> :{local_port}")
+        } else {
+            format!("分流路由 127.0.0.1:{rp} -> {proxy_name}")
+        };
         format!(
-            "切换至 {} ({} · 动态路由 127.0.0.1:{rp} -> :{}){}{}{}",
+            "切换至 {} ({} · {route_desc}){}{}{}",
             opts.target.as_str(),
-            proxy.name,
-            local_port,
+            proxy_name,
             if scope_cleared { " · 已清 scope" } else { "" },
             if cleaned_tracking_items > 0 {
                 format!(" · 已清追踪态 {cleaned_tracking_items} 项")
@@ -470,21 +550,28 @@ pub async fn perform_account_switch(
             },
             if launched { " · 已独立路由重启" } else { "" }
         )
-    } else {
+    } else if local_port > 0 {
         format!(
             "切换至 {} ({})，本地桥接 127.0.0.1:{}{}",
             opts.target.as_str(),
-            proxy.name,
+            proxy_name,
             local_port,
             if launched { "，已带代理启动" } else { "" }
+        )
+    } else {
+        format!(
+            "切换至 {}（代理出口已关闭 · {}）{}",
+            opts.target.as_str(),
+            proxy_name,
+            if launched { "，已启动" } else { "" }
         )
     };
     let _ = store.record_switch_event(
         &account.id,
         &account.email,
         opts.target.as_str(),
-        Some(&proxy.id),
-        Some(ide_router_port.unwrap_or(local_port)),
+        proxy_id_opt.as_deref(),
+        ide_router_port.or(logged_port),
         true,
         &msg,
     );
@@ -493,7 +580,7 @@ pub async fn perform_account_switch(
         account_id: account.id,
         email: account.email,
         target: opts.target,
-        proxy_name: proxy.name,
+        proxy_name,
         local_port,
         ide_router_port,
         token_refreshed,
@@ -532,6 +619,18 @@ pub async fn sync_ide_route_guarded_for_hot_reload(
     bridge: &BridgeManager,
 ) -> Result<HotReloadIdeRouteOutcome> {
     let settings = store.load_settings()?;
+    if !settings.proxy_egress_enabled {
+        bridge
+            .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+            .await;
+        bridge.clear_ide_route().await;
+        if !settings.default_local_hop.trim().is_empty() {
+            let _ = bridge
+                .ensure_ide_router_running(settings.ide_router_port)
+                .await?;
+        }
+        return Ok(HotReloadIdeRouteOutcome::Synced(None));
+    }
     let router_port = bridge
         .ensure_ide_router_running(settings.ide_router_port)
         .await?;
@@ -614,6 +713,18 @@ pub async fn sync_ide_route_to_active_account(
     bridge: &BridgeManager,
 ) -> Result<Option<(AccountRecord, ProxyNode, u16)>> {
     let settings = store.load_settings()?;
+    if !settings.proxy_egress_enabled {
+        bridge
+            .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+            .await;
+        bridge.clear_ide_route().await;
+        if !settings.default_local_hop.trim().is_empty() {
+            let _ = bridge
+                .ensure_ide_router_running(settings.ide_router_port)
+                .await?;
+        }
+        return Ok(None);
+    }
     let router_port = bridge
         .ensure_ide_router_running(settings.ide_router_port)
         .await?;
@@ -642,6 +753,28 @@ pub async fn sync_ide_route_to_active_account(
             Ok(None)
         }
     }
+}
+
+/// 根据全局 `proxy_egress_enabled` 解析账号应使用的出站 HTTP 目标与可选绑定节点。
+pub async fn resolve_account_http_target(
+    store: &Store,
+    bridge: &BridgeManager,
+    settings: &AppSettings,
+    account: &AccountRecord,
+) -> Result<(ProxyTarget, Option<ProxyNode>)> {
+    if !settings.proxy_egress_enabled {
+        return Ok((ProxyTarget::from_hop_setting(&settings.default_local_hop), None));
+    }
+    let proxy = resolve_bound_proxy(store, account)?;
+    let port = if crate::bridge::check_local_port_open("127.0.0.1", proxy.effective_port(), 150)
+        .await
+        .is_some()
+    {
+        proxy.effective_port()
+    } else {
+        bridge.ensure_node_running(&proxy).await?
+    };
+    Ok((ProxyTarget::LocalPort(port), Some(proxy)))
 }
 
 pub fn resolve_bound_proxy(store: &Store, account: &AccountRecord) -> Result<ProxyNode> {

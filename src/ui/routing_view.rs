@@ -17,6 +17,7 @@ use crate::ui::workspace::{EventsViewTab, NavTab, Workspace};
 
 pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> impl IntoElement {
     let policy = IdeSplitPolicy::from_settings(&ws.settings);
+    let egress_enabled = ws.settings.proxy_egress_enabled;
     let is_split = !policy.is_global();
     let hop_addr = ws.settings.default_local_hop.trim().to_string();
     let has_hop = !hop_addr.is_empty();
@@ -24,8 +25,8 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         .settings
         .ide_split_fallback
         .eq_ignore_ascii_case("direct");
-    let effective_default_hop = is_split && !fallback_is_direct && has_hop;
-    let effective_default_direct = is_split && (fallback_is_direct || !has_hop);
+    let effective_default_hop = (!egress_enabled || is_split) && !fallback_is_direct && has_hop;
+    let effective_default_direct = (!egress_enabled || is_split) && (fallback_is_direct || !has_hop);
 
     let extra_account_list = parse_domain_list(&ws.settings.ide_split_extra_account_domains);
     let hop_list = parse_domain_list(&ws.settings.ide_split_hop_domains);
@@ -39,7 +40,8 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         .bg(palette.subtle_bg)
         .border_1()
         .border_color(palette.border)
-        .gap(px(2.));
+        .gap(px(2.))
+        .when(!egress_enabled, |el| el.opacity(0.5));
     for (idx, (val, label)) in [("split", "智能分流"), ("global", "全局账号代理")]
         .iter()
         .enumerate()
@@ -91,7 +93,7 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         .border_1()
         .border_color(palette.border)
         .gap(px(2.))
-        .when(!is_split, |el| el.opacity(0.55));
+        .when(egress_enabled && !is_split, |el| el.opacity(0.55));
     for (idx, (val, label)) in [("auto", "前置代理"), ("direct", "本机直连")]
         .iter()
         .enumerate()
@@ -558,12 +560,13 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         .rounded_2xl()
         .bg(palette.card_bg)
         .border_1()
-        .border_color(if !is_split {
+        .border_color(if egress_enabled && !is_split {
             palette.border_strong
         } else {
             palette.border
         })
         .shadow(palette.card_shadow(false))
+        .when(!egress_enabled, |el| el.opacity(0.58))
         .child(
             // 栏头
             h_flex()
@@ -584,7 +587,15 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                             h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(status_dot(palette.accent_indigo, true, 7.))
+                                .child(status_dot(
+                                    if egress_enabled {
+                                        palette.accent_indigo
+                                    } else {
+                                        palette.status_idle
+                                    },
+                                    egress_enabled,
+                                    7.,
+                                ))
                                 .child(
                                     div()
                                         .text_size(px(13.))
@@ -598,7 +609,15 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                 .text_size(px(11.))
                                 .text_color(palette.text_muted)
                                 .truncate()
-                                .child(active_proxy_label.clone()),
+                                .child(if !egress_enabled {
+                                    if has_hop {
+                                        format!("已关闭 · 流量转 {hop_addr}")
+                                    } else {
+                                        "已关闭 · 回落本机直连".to_string()
+                                    }
+                                } else {
+                                    active_proxy_label.clone()
+                                }),
                         ),
                 )
                 .child(
@@ -607,19 +626,29 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                         .px(px(7.5))
                         .py(px(2.5))
                         .rounded_full()
-                        .bg(if !is_split {
+                        .bg(if !egress_enabled {
+                            palette.warn_tint
+                        } else if !is_split {
                             palette.primary_bg
                         } else {
                             palette.indigo_tint
                         })
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if !is_split {
+                        .text_color(if !egress_enabled {
+                            palette.accent_amber
+                        } else if !is_split {
                             palette.primary_fg
                         } else {
                             palette.accent_indigo
                         })
-                        .child(if !is_split {
+                        .child(if !egress_enabled {
+                            if has_hop {
+                                "已关闭 → 走前置"
+                            } else {
+                                "已关闭 → 直连"
+                            }
+                        } else if !is_split {
                             "全局接管 (*)"
                         } else {
                             "Fail-Closed"
@@ -637,7 +666,7 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                     v_flex()
                         .w_full()
                         .gap(px(12.))
-                        .when(!is_split, |el| {
+                        .when(egress_enabled && !is_split, |el| {
                             el.child(
                                 div()
                                     .w_full()
@@ -758,7 +787,13 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
     }
     let col2_count = hop_list.len() + col2_legacy_cnt;
 
-    let (col2_badge_txt, col2_badge_bg, col2_badge_fg) = if !is_split {
+    let (col2_badge_txt, col2_badge_bg, col2_badge_fg) = if !egress_enabled {
+        if has_hop {
+            ("当前主出口（含 Google）", palette.ok_tint, palette.status_ok)
+        } else {
+            ("未配跳板 · 回落直连", palette.warn_tint, palette.status_warn)
+        }
+    } else if !is_split {
         ("全局模式暂停", palette.subtle_bg, palette.text_faint)
     } else if !has_hop {
         ("未配跳板 · 回落直连", palette.warn_tint, palette.status_warn)
@@ -775,13 +810,13 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         .rounded_2xl()
         .bg(palette.card_bg)
         .border_1()
-        .border_color(if effective_default_hop {
-            palette.status_ok.opacity(0.5)
+        .border_color(if (!egress_enabled && has_hop) || effective_default_hop {
+            palette.status_ok.opacity(0.55)
         } else {
             palette.border
         })
         .shadow(palette.card_shadow(false))
-        .when(!is_split, |el| el.opacity(0.75))
+        .when(egress_enabled && !is_split, |el| el.opacity(0.75))
         .child(
             h_flex()
                 .w_full()
@@ -877,7 +912,9 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                         .border_color(palette.border)
                                         .text_size(px(11.))
                                         .text_color(palette.text_faint)
-                                        .child(if effective_default_hop {
+                                        .child(if !egress_enabled && has_hop {
+                                            "代理出口已关闭，Google 生态与未命中流量统一走此前置代理"
+                                        } else if effective_default_hop {
                                             "未命中流量默认走前置"
                                         } else {
                                             "留空 · 可加 github.com 等"
@@ -928,7 +965,7 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         local_chips = local_chips.child(static_chip((*d).to_string()));
     }
 
-    let (col3_badge_txt, col3_badge_bg, col3_badge_fg) = if !is_split {
+    let (col3_badge_txt, col3_badge_bg, col3_badge_fg) = if egress_enabled && !is_split {
         ("全局模式暂停", palette.subtle_bg, palette.text_faint)
     } else if effective_default_direct {
         ("未命中默认兜底", palette.warn_tint, palette.accent_amber)
@@ -949,7 +986,7 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
             palette.border
         })
         .shadow(palette.card_shadow(false))
-        .when(!is_split, |el| el.opacity(0.75))
+        .when(egress_enabled && !is_split, |el| el.opacity(0.75))
         .child(
             h_flex()
                 .w_full()
@@ -1076,10 +1113,87 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         .child(col2)
         .child(col3);
 
+    let egress_off_banner = if !egress_enabled {
+        let this_reopen = this.clone();
+        let target_desc = if has_hop {
+            format!("前置代理 {hop_addr}")
+        } else {
+            "本机直连（系统网络 / TUN）".to_string()
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(14.))
+                .py(px(10.))
+                .rounded_2xl()
+                .bg(palette.warn_tint)
+                .border_1()
+                .border_color(palette.status_warn.opacity(0.45))
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(status_dot(palette.accent_amber, true, 7.))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(format!(
+                                            "账号代理出口已关闭 · 当前统一走 {target_desc}"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .child("已停止全部本地 :109XX 节点代理并保留现存出站分流设置（域名透传至前置代理，Clash 域名分流正常生效；本机直连例外继续生效）"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("routing-reopen-egress")
+                        .flex_shrink_0()
+                        .px(px(11.))
+                        .py(px(5.5))
+                        .rounded_lg()
+                        .bg(palette.card_solid_bg)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.subtle_bg))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .on_click(move |_, _, cx| {
+                            let _ = this_reopen.update(cx, |w, cx| {
+                                w.toggle_proxy_egress(true, cx);
+                            });
+                        })
+                        .child("重新开启代理出口"),
+                ),
+        )
+    } else {
+        None
+    };
+
     v_flex()
         .size_full()
         .min_h_0()
         .gap(px(12.))
+        .when_some(egress_off_banner, |el, b| el.child(b))
         .child(control_card)
         .child(columns)
 }

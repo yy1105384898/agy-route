@@ -63,6 +63,8 @@ pub fn render(
         })
         .count();
 
+    let egress_enabled = ws.settings.proxy_egress_enabled;
+    let fallback_label = ws.egress_fallback_label();
     let enabled_proxies = ws.proxies.iter().filter(|p| p.enabled).count();
     let online_bridges = ws.bridges.iter().filter(|b| b.listening).count();
     let bound_accounts = ws
@@ -71,14 +73,24 @@ pub fn render(
         .filter(|a| a.bound_proxy_id.is_some())
         .count();
 
-    let router_ok = ws.ide_router.listening && ws.ide_router.proxy_name.is_some();
+    let hop_direct = ws.settings.default_local_hop.trim().is_empty();
+    let hop_ok = hop_direct || ws.hop_status.online;
+    let router_ok = if egress_enabled {
+        ws.ide_router.listening && ws.ide_router.proxy_name.is_some()
+    } else if hop_direct {
+        true
+    } else {
+        ws.ide_router.listening && ws.hop_status.online
+    };
     let router_conns = ws.ide_router.total_conns
         + ws.bridges.iter().map(|b| b.total_conns).sum::<u64>();
 
-    let hop_direct = ws.settings.default_local_hop.trim().is_empty();
-    let hop_ok = hop_direct || ws.hop_status.online;
     let hop_sub = if hop_direct {
-        "直连上游".to_string()
+        if egress_enabled {
+            "直连上游".to_string()
+        } else {
+            "代理出口已关 · 系统网络".to_string()
+        }
     } else if ws.hop_status.online {
         format!(
             "跳板 {} · {}ms",
@@ -108,16 +120,32 @@ pub fn render(
             palette,
         ))
         .child(kpi_card(
-            "代理桥接",
-            format!("{online_bridges} / {enabled_proxies} 在线"),
+            "代理出口",
+            if !egress_enabled {
+                "已关闭 · 走前置".to_string()
+            } else {
+                format!("{online_bridges} / {enabled_proxies} 在线")
+            },
             hop_sub,
             CatalogIcon::Waypoints,
-            if hop_ok && online_bridges > 0 {
+            if !egress_enabled {
+                if hop_ok {
+                    palette.status_ok
+                } else {
+                    palette.status_warn
+                }
+            } else if hop_ok && online_bridges > 0 {
                 palette.status_ok
             } else {
                 palette.status_warn
             },
-            if hop_ok && online_bridges > 0 {
+            if !egress_enabled {
+                if hop_ok {
+                    palette.ok_tint
+                } else {
+                    palette.warn_tint
+                }
+            } else if hop_ok && online_bridges > 0 {
                 palette.ok_tint
             } else {
                 palette.warn_tint
@@ -125,13 +153,21 @@ pub fn render(
             palette,
         ))
         .child(kpi_card(
-            "独立路由",
-            if router_ok {
+            if egress_enabled { "独立路由" } else { "出站分流" },
+            if !egress_enabled && hop_direct {
+                "直连系统网络".to_string()
+            } else if !egress_enabled && router_ok {
+                format!(":{} → 前置", ws.ide_router.port)
+            } else if router_ok {
                 format!(":{} 在线", ws.ide_router.port)
             } else {
                 format!(":{} 待绑定", ws.ide_router.port)
             },
-            format!("已绑 {bound_accounts}/{total_accounts} · 累计 {router_conns} 次"),
+            if egress_enabled {
+                format!("已绑 {bound_accounts}/{total_accounts} · 累计 {router_conns} 次")
+            } else {
+                format!("{fallback_label} · 累计 {router_conns} 次")
+            },
             CatalogIcon::ShieldCheck,
             if router_ok {
                 palette.accent_indigo
@@ -318,9 +354,12 @@ fn render_current_session_card(
     if let Some(acc) = matched_account {
         let (w_pct, h_pct) = extract_w_5h_summary(acc);
         let cpa_groups = extract_cpa_quota_groups(acc);
+        let egress_enabled = ws.settings.proxy_egress_enabled;
+        let fallback_label = ws.egress_fallback_label();
         let proxy = ws.proxy_for(acc.bound_proxy_id.as_deref());
-        let can_switch =
-            proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true)) && !acc.disabled;
+        let can_switch = (!egress_enabled
+            || proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true)))
+            && !acc.disabled;
 
         let aid_ref = acc.id.clone();
         let aid_agy = acc.id.clone();
@@ -377,16 +416,20 @@ fn render_current_session_card(
                                                 .text_size(px(11.))
                                                 .text_color(palette.text_muted)
                                                 .truncate()
-                                                .child(match proxy {
-                                                    Some(p) => format!(
-                                                        "{} · :{} · {}",
-                                                        p.name,
-                                                        p.effective_port(),
-                                                        p.last_egress_ip
-                                                            .as_deref()
-                                                            .unwrap_or("待测出口")
-                                                    ),
-                                                    None => "未绑定代理出口".into(),
+                                                .child(if !egress_enabled {
+                                                    format!("代理出口已关闭 · {fallback_label}")
+                                                } else {
+                                                    match proxy {
+                                                        Some(p) => format!(
+                                                            "{} · :{} · {}",
+                                                            p.name,
+                                                            p.effective_port(),
+                                                            p.last_egress_ip
+                                                                .as_deref()
+                                                                .unwrap_or("待测出口")
+                                                        ),
+                                                        None => "未绑定代理出口".into(),
+                                                    }
                                                 }),
                                         ),
                                 ),
@@ -397,21 +440,45 @@ fn render_current_session_card(
 
         // 单行极简中性白玻璃路由条（合并原两条重复绿色横幅）
         let router = &ws.ide_router;
-        let router_ok = router.listening && router.proxy_name.is_some();
-        let route_summary = match (&router.proxy_name, proxy) {
-            (Some(pname), _) => format!(
-                ":{} → {} ({}){}",
-                router.port,
-                pname,
-                router.egress_ip.as_deref().unwrap_or("待测IP"),
-                if ws.settings.ide_force_http1 {
-                    " · HTTP/1.1"
-                } else {
-                    ""
-                }
-            ),
-            (None, None) => "未绑定代理出口，已阻止直连".into(),
-            (None, Some(_)) => format!(":{} 待激活", router.port),
+        let hop_direct = ws.settings.default_local_hop.trim().is_empty();
+        let router_ok = if egress_enabled {
+            router.listening && router.proxy_name.is_some()
+        } else if hop_direct {
+            true
+        } else {
+            router.listening && ws.hop_status.online
+        };
+        let route_err = egress_enabled && proxy.is_none();
+        let route_summary = if !egress_enabled {
+            if hop_direct {
+                "代理出口已关闭 · 本机直连（系统网络 / Clash TUN）".into()
+            } else {
+                format!(
+                    ":{} → {fallback_label}（保留现存分流）{}",
+                    router.port,
+                    if ws.settings.ide_force_http1 {
+                        " · HTTP/1.1"
+                    } else {
+                        ""
+                    }
+                )
+            }
+        } else {
+            match (&router.proxy_name, proxy) {
+                (Some(pname), _) => format!(
+                    ":{} → {} ({}){}",
+                    router.port,
+                    pname,
+                    router.egress_ip.as_deref().unwrap_or("待测IP"),
+                    if ws.settings.ide_force_http1 {
+                        " · HTTP/1.1"
+                    } else {
+                        ""
+                    }
+                ),
+                (None, None) => "未绑定代理出口，已阻止直连".into(),
+                (None, Some(_)) => format!(":{} 待激活", router.port),
+            }
         };
         let auto_badge = if ws.auto_switch.enabled {
             let mode_txt = if ws.auto_switch.mode.eq_ignore_ascii_case("notify") {
@@ -437,7 +504,7 @@ fn render_current_session_card(
                 .rounded_xl()
                 .bg(palette.muted_surface_bg)
                 .border_1()
-                .border_color(if proxy.is_none() {
+                .border_color(if route_err {
                     palette.status_err.opacity(0.35)
                 } else {
                     palette.border
@@ -454,7 +521,7 @@ fn render_current_session_card(
                         .child(status_dot(
                             if router_ok {
                                 palette.status_ok
-                            } else if proxy.is_none() {
+                            } else if route_err {
                                 palette.status_err
                             } else {
                                 palette.status_warn
@@ -466,7 +533,7 @@ fn render_current_session_card(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if proxy.is_none() {
+                                .text_color(if route_err {
                                     palette.status_err
                                 } else {
                                     palette.text_secondary
@@ -1182,7 +1249,7 @@ fn render_quick_switch_or_onboarding(
     });
 
     // 与后台自动换号 100% 同源的实时接力顺位（优先用户编排队列，按设置决定是否回退池内健康号）
-    let ranked_next = crate::core::autoswitch::rank_auto_switch_candidates_with_order(
+    let ranked_next = crate::core::autoswitch::rank_auto_switch_candidates_with_egress(
         &ws.accounts,
         &ws.proxies,
         active_acc.map(|a| a.id.as_str()),
@@ -1194,6 +1261,8 @@ fn render_quick_switch_or_onboarding(
         ws.settings.auto_switch_trigger_pct,
         &ws.settings.auto_switch_order,
         ws.settings.auto_switch_fallback_pool,
+        ws.settings.proxy_egress_enabled,
+        &ws.settings.default_local_hop,
         chrono::Utc::now().timestamp(),
     );
 
@@ -1632,11 +1701,13 @@ fn render_quick_switch_or_onboarding(
                                     .text_size(px(11.))
                                     .text_color(palette.text_muted)
                                     .truncate()
-                                    .child(
+                                    .child(if !ws.settings.proxy_egress_enabled {
+                                        ws.egress_fallback_label()
+                                    } else {
                                         proxy
                                             .map(|p| format!("{} · :{}", p.name, p.effective_port()))
-                                            .unwrap_or_else(|| "未绑出口".into()),
-                                    ),
+                                            .unwrap_or_else(|| "未绑出口".into())
+                                    }),
                             ),
                     ),
             )
@@ -1900,10 +1971,13 @@ fn render_quick_switch_or_onboarding(
         .shadow(palette.card_shadow(false));
 
     if let Some(cur) = active_acc {
-        let proxy_name = ws
-            .proxy_for(cur.bound_proxy_id.as_deref())
-            .map(|p| p.name.as_str())
-            .unwrap_or("未绑出口");
+        let proxy_name = if !ws.settings.proxy_egress_enabled {
+            ws.egress_fallback_label()
+        } else {
+            ws.proxy_for(cur.bound_proxy_id.as_deref())
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "未绑出口".to_string())
+        };
         let (w_pct, h_pct) = extract_w_5h_summary(cur);
         full_list = full_list.child(
             h_flex()

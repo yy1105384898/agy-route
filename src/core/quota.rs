@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::bridge::probe::build_bound_http_client;
+use crate::bridge::probe::{ProxyTarget, build_http_client_for_target};
 use crate::core::models::{
     AccountRecord, AppSettings, ModelQuota, ProxyNode, QuotaBucket, QuotaGroup, QuotaSnapshot,
 };
@@ -479,11 +479,16 @@ fn parse_load_code_assist_resp(data: LoadProjectResp) -> LoadCodeAssistOutcome {
     }
 }
 
+/// 切号前实时检查账号在 Antigravity 2.37+ IDE / CLI 中的个人层资格（支持账号桥接 / 前置代理 / 直连）。
+pub async fn check_ide_eligibility_via_target(
+    access_token: &str,
+    target: &ProxyTarget,
+    hub_user_agent: &str,
+) -> Result<LoadCodeAssistOutcome> {
+    check_ide_eligibility_via_target_with_probe(access_token, target, hub_user_agent, false).await
+}
+
 /// 切号前实时检查账号在 Antigravity 2.37+ IDE / CLI 中的个人层资格（走账号专属桥接）。
-///
-/// 默认仅走控制面 `loadCodeAssist` 轻量门禁，不再在每次切号前自动发送静态 `"hi"` 数据面
-/// `generateContent` 探针（降低第三方客户端协议特征与无效推理消耗）；
-/// 仅当显式调用 `check_ide_eligibility_with_probe(..., true)` 或 `probe_single_account_ban` 时才执行深度验封。
 pub async fn check_ide_eligibility(
     access_token: &str,
     local_port: u16,
@@ -499,7 +504,23 @@ pub async fn check_ide_eligibility_with_probe(
     hub_user_agent: &str,
     run_ban_probe: bool,
 ) -> Result<LoadCodeAssistOutcome> {
-    let client = build_bound_http_client(local_port, 15)?;
+    check_ide_eligibility_via_target_with_probe(
+        access_token,
+        &ProxyTarget::LocalPort(local_port),
+        hub_user_agent,
+        run_ban_probe,
+    )
+    .await
+}
+
+/// 切号前资格检查（通用出站目标版本）。
+pub async fn check_ide_eligibility_via_target_with_probe(
+    access_token: &str,
+    target: &ProxyTarget,
+    hub_user_agent: &str,
+    run_ban_probe: bool,
+) -> Result<LoadCodeAssistOutcome> {
+    let client = build_http_client_for_target(target, 15)?;
     let now = chrono::Utc::now().timestamp();
     let mut lca = fetch_load_code_assist(&client, access_token, hub_user_agent).await;
     if !lca.fetched {
@@ -559,6 +580,40 @@ pub async fn check_ide_eligibility_with_probe(
 ///
 /// 默认不再隐式发送静态 `"hi"` 数据面 `generateContent` 推理探针（显式深度验封请调用 `probe_single_account_ban`）。
 /// 强制通过指定本地桥接端口 `local_port` 访问，禁止并发全池自动调用。
+/// 通用出站目标的三段式控制面配额与资格拉取。
+pub async fn fetch_single_account_quota_via_target(
+    access_token: &str,
+    cached_project_id: Option<&str>,
+    target: &ProxyTarget,
+    hub_user_agent: &str,
+) -> Result<(QuotaSnapshot, Option<String>)> {
+    fetch_single_account_quota_with_options(
+        access_token,
+        cached_project_id,
+        target,
+        hub_user_agent,
+        false,
+    )
+    .await
+}
+
+/// 通用出站目标的轻量控制面巡检。
+pub async fn fetch_single_account_quota_light_via_target(
+    access_token: &str,
+    cached_project_id: Option<&str>,
+    target: &ProxyTarget,
+    hub_user_agent: &str,
+) -> Result<(QuotaSnapshot, Option<String>)> {
+    fetch_single_account_quota_with_options(
+        access_token,
+        cached_project_id,
+        target,
+        hub_user_agent,
+        false,
+    )
+    .await
+}
+
 pub async fn fetch_single_account_quota(
     access_token: &str,
     cached_project_id: Option<&str>,
@@ -568,7 +623,7 @@ pub async fn fetch_single_account_quota(
     fetch_single_account_quota_with_options(
         access_token,
         cached_project_id,
-        local_port,
+        &ProxyTarget::LocalPort(local_port),
         hub_user_agent,
         false,
     )
@@ -586,7 +641,7 @@ pub async fn fetch_single_account_quota_light(
     fetch_single_account_quota_with_options(
         access_token,
         cached_project_id,
-        local_port,
+        &ProxyTarget::LocalPort(local_port),
         hub_user_agent,
         false,
     )
@@ -596,11 +651,11 @@ pub async fn fetch_single_account_quota_light(
 async fn fetch_single_account_quota_with_options(
     access_token: &str,
     cached_project_id: Option<&str>,
-    local_port: u16,
+    target: &ProxyTarget,
     hub_user_agent: &str,
     run_ban_probe: bool,
 ) -> Result<(QuotaSnapshot, Option<String>)> {
-    let client = build_bound_http_client(local_port, 20)?;
+    let client = build_http_client_for_target(target, 20)?;
     let fetched_at = chrono::Utc::now().timestamp();
 
     // 1. loadCodeAssist（订阅等级、项目 ID 与 2.37 个人层资格唯一权威来源）
@@ -1034,15 +1089,17 @@ pub fn select_due_accounts_for_refresh(
         if acc.quota.as_ref().is_some_and(|q| q.is_banned()) {
             continue;
         }
-        // 必须绑定已启用且未送中的隔离出口
-        let Some(proxy_id) = acc.bound_proxy_id.as_deref() else {
-            continue;
-        };
-        let Some(proxy) = proxy_map.get(proxy_id) else {
-            continue;
-        };
-        if !proxy.enabled || proxy.hk_redirected == Some(true) {
-            continue;
+        // 开启账号代理出口时，必须绑定已启用且未送中的隔离出口；关闭代理出口时直接走前置代理/直连，无需绑定节点
+        if settings.proxy_egress_enabled {
+            let Some(proxy_id) = acc.bound_proxy_id.as_deref() else {
+                continue;
+            };
+            let Some(proxy) = proxy_map.get(proxy_id) else {
+                continue;
+            };
+            if !proxy.enabled || proxy.hk_redirected == Some(true) {
+                continue;
+            }
         }
         // 失败退避期保护（手动 force_all 可跳过退避）
         if !force_all && backoff_until.get(&acc.id).copied().unwrap_or(0) > now_secs {
@@ -1458,6 +1515,17 @@ pub async fn probe_single_account_ban_with_client(
     Ok(BanProbeResult::Unknown(last_note))
 }
 
+/// 单号数据面验封探针（通用出站目标版本）。
+pub async fn probe_single_account_ban_via_target(
+    access_token: &str,
+    project_id: Option<&str>,
+    target: &ProxyTarget,
+    hub_user_agent: &str,
+) -> Result<BanProbeResult> {
+    let client = build_http_client_for_target(target, 20)?;
+    probe_single_account_ban_with_client(&client, access_token, project_id, hub_user_agent).await
+}
+
 /// 单号数据面验封探针（供 CLI `probe-ban`、UI 验封按钮及配额刷新调用）。
 pub async fn probe_single_account_ban(
     access_token: &str,
@@ -1465,8 +1533,13 @@ pub async fn probe_single_account_ban(
     local_port: u16,
     hub_user_agent: &str,
 ) -> Result<BanProbeResult> {
-    let client = build_bound_http_client(local_port, 20)?;
-    probe_single_account_ban_with_client(&client, access_token, project_id, hub_user_agent).await
+    probe_single_account_ban_via_target(
+        access_token,
+        project_id,
+        &ProxyTarget::LocalPort(local_port),
+        hub_user_agent,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -1029,9 +1029,12 @@ pub fn render_settings(
                 .into_any_element()
         }
         SettingsSection::Proxy => {
+            let this_toggle_egress = this.clone();
             let this_clear_hop = this.clone();
             let this_detect_env_hop = this.clone();
             let this_force_h1 = this.clone();
+            let egress_enabled = ws.settings.proxy_egress_enabled;
+            let fallback_label = ws.egress_fallback_label();
 
             let mut hop_bar = h_flex().w_full().flex_wrap().items_center().gap(px(6.));
             hop_bar = hop_bar.child(
@@ -1130,7 +1133,42 @@ pub fn render_settings(
                 .gap(px(14.))
                 .child(
                     card_shell()
-                        .child(section_header(CatalogIcon::Waypoints, "前置跳板与路由端口"))
+                        .child(section_header(CatalogIcon::Waypoints, "代理出口与前置跳板"))
+                        .child(
+                            setting_row_base("toggle-proxy-egress")
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_toggle_egress.update(cx, |w, cx| {
+                                        let next = !w.settings.proxy_egress_enabled;
+                                        w.toggle_proxy_egress(next, cx);
+                                    });
+                                })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child("启用账号代理出口（:109XX 独立节点桥接）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child(if egress_enabled {
+                                                    "已开启：账号流量经各自绑定的独立代理出口转发；若本机已有 Clash 链式代理，可关闭以去掉多余代理层".to_string()
+                                                } else {
+                                                    format!(
+                                                        "已关闭：已清理所有节点桥接，当前统一走 {fallback_label} 并保留现存出站分流设置（节点配置已保留）"
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(toggle_switch(egress_enabled, palette)),
+                        )
                         .child(field(
                             "默认前置跳板（留空直连）",
                             Input::new(&ws.settings_form.default_local_hop),

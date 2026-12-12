@@ -673,6 +673,9 @@ pub struct AppSettings {
     pub switch_cooldown_minutes: u32,
     /// 本地回环控制端口（单实例唤醒 + CLI 协同）
     pub control_port: u16,
+    /// 是否启用账号专属代理出口（默认 true；关闭后清理并停用 :109XX 账号节点桥接，所有流量改为走前置代理及现存出站分流设置）
+    #[serde(default = "default_true")]
+    pub proxy_egress_enabled: bool,
     /// IDE 专属免 TUN 动态路由监听端口（默认 18921，随当前激活账号原子切换出口，Fail-Closed）
     #[serde(default = "default_ide_router_port")]
     pub ide_router_port: u16,
@@ -823,6 +826,7 @@ impl Default for AppSettings {
             privacy_mask_accounts: false,
             switch_cooldown_minutes: 30,
             control_port: 18920,
+            proxy_egress_enabled: true,
             ide_router_port: DEFAULT_IDE_ROUTER_PORT,
             ide_force_http1: true,
             auto_switch_enabled: false,
@@ -1000,11 +1004,14 @@ mod tests {
         }"#;
         let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy json");
         assert!(!parsed.privacy_mask_accounts);
+        assert!(parsed.proxy_egress_enabled);
 
         let mut masked = parsed;
         masked.privacy_mask_accounts = true;
+        masked.proxy_egress_enabled = false;
         let encoded = serde_json::to_string(&masked).expect("serialize");
         let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
         assert!(decoded.privacy_mask_accounts);
+        assert!(!decoded.proxy_egress_enabled);
     }
 }

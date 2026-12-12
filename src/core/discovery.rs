@@ -660,6 +660,55 @@ pub fn pick_executable_dialog(title: &str, filter_label: &str, pattern: &str) ->
     }
 }
 
+/// 弹出系统原生文件保存对话框（Windows 原生 `GetSaveFileNameW` / macOS 原生 Finder `choose file name`）。
+pub fn save_file_dialog(
+    title: &str,
+    default_name: &str,
+    filter_label: &str,
+    pattern: &str,
+    default_ext: &str,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        win_dialog::save_file_dialog(title, default_name, filter_label, pattern, default_ext)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (filter_label, pattern, default_ext);
+        let script = r#"
+            set promptText to system attribute "AGY_DIALOG_PROMPT"
+            set defName to system attribute "AGY_DIALOG_DEFAULT_NAME"
+            try
+                set pickedFile to choose file name with prompt promptText default name defName
+                return POSIX path of pickedFile
+            on error
+                return ""
+            end try
+        "#;
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .env("AGY_DIALOG_PROMPT", title)
+            .env("AGY_DIALOG_DEFAULT_NAME", default_name)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let selected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if selected.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(selected))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (title, default_name, filter_label, pattern, default_ext);
+        None
+    }
+}
+
 /// 弹出系统原生文件夹选择对话框，返回选中的目录绝对路径（取消则返回 `None`）。
 pub fn pick_folder_dialog(title: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -1047,6 +1096,7 @@ mod win_dialog {
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
 
     #[repr(C)]
     struct OpenFileNameW {
@@ -1078,6 +1128,7 @@ mod win_dialog {
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
     }
 
     pub fn open_file_dialog(title: &str, filter_label: &str, pattern: &str) -> Option<PathBuf> {
@@ -1122,6 +1173,74 @@ mod win_dialog {
         };
 
         let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let selected = String::from_utf16_lossy(&file_buf[..end]).trim().to_string();
+        if selected.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(selected))
+        }
+    }
+
+    pub fn save_file_dialog(
+        title: &str,
+        default_name: &str,
+        filter_label: &str,
+        pattern: &str,
+        default_ext: &str,
+    ) -> Option<PathBuf> {
+        let mut filter_w: Vec<u16> = Vec::new();
+        filter_w.extend(filter_label.encode_utf16());
+        filter_w.push(0);
+        filter_w.extend(pattern.encode_utf16());
+        filter_w.push(0);
+        filter_w.extend("所有文件 (*.*)".encode_utf16());
+        filter_w.push(0);
+        filter_w.extend("*.*".encode_utf16());
+        filter_w.push(0);
+        filter_w.push(0);
+
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let def_ext_w: Vec<u16> = default_ext.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut file_buf = vec![0u16; 1024];
+        for (idx, u) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+            file_buf[idx] = u;
+        }
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter_w.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title_w.as_ptr(),
+            flags: OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: if default_ext.is_empty() {
+                std::ptr::null()
+            } else {
+                def_ext_w.as_ptr()
+            },
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
         if ok == 0 {
             return None;
         }

@@ -31,8 +31,9 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::bridge::BridgeManager;
-use crate::core::acp_profile::{prepare_acp_profile, sync_refreshed_token_back};
-use crate::core::autoswitch::rank_auto_switch_candidates_with_order;
+use crate::bridge::probe::ProxyTarget;
+use crate::core::acp_profile::{prepare_acp_profile_for_target, sync_refreshed_token_back};
+use crate::core::autoswitch::rank_auto_switch_candidates_with_egress;
 use crate::core::keyring_win::atomic_write;
 use crate::core::models::{
     AccountRecord, AcpLiveBackendEntry, AcpLiveSessionSnapshot, AcpSelfTestReport, AppSettings,
@@ -309,15 +310,20 @@ impl AcpBackendFactory for RealAcpBackendFactory {
             let Ok(Some(mut acc)) = store.get_account(&aid) else {
                 return;
             };
-            let Ok(proxy) = resolve_bound_proxy(&store, &acc) else {
-                return;
+            let http_target = if settings.proxy_egress_enabled {
+                let Ok(proxy) = resolve_bound_proxy(&store, &acc) else {
+                    return;
+                };
+                let port = proxy.effective_port();
+                if !tcp_port_listening(port) {
+                    return;
+                }
+                ProxyTarget::LocalPort(port)
+            } else {
+                ProxyTarget::from_hop_setting(&settings.default_local_hop)
             };
-            let port = proxy.effective_port();
-            if !tcp_port_listening(port) {
-                return;
-            }
             let Ok((fresh_token, refreshed)) =
-                crate::core::oauth::ensure_fresh_token_via_bridge(&acc.token, port).await
+                crate::core::oauth::ensure_fresh_token_via_target(&acc.token, &http_target).await
             else {
                 return;
             };
@@ -325,10 +331,10 @@ impl AcpBackendFactory for RealAcpBackendFactory {
                 acc.token = fresh_token;
                 let _ = store.update_account_token_only(&acc.id, &acc.token);
             }
-            let Ok((mut snap, pid)) = crate::core::quota::fetch_single_account_quota_light(
+            let Ok((mut snap, pid)) = crate::core::quota::fetch_single_account_quota_light_via_target(
                 &acc.token.access_token,
                 acc.token.project_id.as_deref(),
-                port,
+                &http_target,
                 &settings.hub_user_agent(),
             )
             .await
@@ -385,13 +391,38 @@ impl AcpBackendFactory for RealAcpBackendFactory {
                 .store
                 .get_account(account_id)?
                 .ok_or_else(|| anyhow!("ACP 选中的账号不存在: {account_id}"))?;
-            let proxy = resolve_bound_proxy(&self.store, &account)?;
-            self.ensure_proxy_listening(&proxy).await?;
+            let (proxy_name, proxy_port, http_target, spawn_proxy_url) =
+                if settings.proxy_egress_enabled {
+                    let proxy = resolve_bound_proxy(&self.store, &account)?;
+                    self.ensure_proxy_listening(&proxy).await?;
+                    let port = proxy.effective_port();
+                    (
+                        proxy.name,
+                        port,
+                        ProxyTarget::LocalPort(port),
+                        Some(format!("http://127.0.0.1:{port}")),
+                    )
+                } else {
+                    let t = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                    let label = t.display_label();
+                    let spawn_url = if !settings.default_local_hop.trim().is_empty()
+                        && tcp_port_listening(settings.ide_router_port)
+                    {
+                        // 复用 :18921 本地分流口，兼容纯 SOCKS5 跳板且保留出站分流设置
+                        Some(format!("http://127.0.0.1:{}", settings.ide_router_port))
+                    } else {
+                        t.env_proxy_url()
+                    };
+                    (label, 0, t, spawn_url)
+                };
 
-            let prepared = prepare_acp_profile(
+            let prepared = prepare_acp_profile_for_target(
                 &self.store,
                 &account,
-                &proxy,
+                proxy_name,
+                proxy_port,
+                &http_target,
+                spawn_proxy_url.as_deref(),
                 &settings,
                 self.options.dangerously_skip_permissions,
                 &self.options.extra_agy_args,
@@ -536,7 +567,9 @@ pub fn select_acp_account_from_pool(
                 .find(|a| a.email.eq_ignore_ascii_case(email))
             {
                 if !cooldown_account_ids.contains(&acc.id) {
-                    let _ = resolve_bound_proxy(store, acc)?;
+                    if settings.proxy_egress_enabled {
+                        let _ = resolve_bound_proxy(store, acc)?;
+                    }
                     return Ok(acc.clone());
                 }
             }
@@ -546,14 +579,16 @@ pub fn select_acp_account_from_pool(
         if cooldown_account_ids.contains(&acc.id) {
             bail!("指定账号 {} 当前处于限流冷却中", acc.email);
         }
-        let _ = resolve_bound_proxy(store, &acc)?;
+        if settings.proxy_egress_enabled {
+            let _ = resolve_bound_proxy(store, &acc)?;
+        }
         return Ok(acc);
     }
 
     let now_unix = Utc::now().timestamp();
     let min_pct = settings.acp_quota_floor_pct.clamp(0, 80);
 
-    let ranked = rank_auto_switch_candidates_with_order(
+    let ranked = rank_auto_switch_candidates_with_egress(
         accounts,
         proxies,
         None,
@@ -565,6 +600,8 @@ pub fn select_acp_account_from_pool(
         0,
         &settings.auto_switch_order,
         true,
+        settings.proxy_egress_enabled,
+        &settings.default_local_hop,
         now_unix,
     );
 
@@ -582,13 +619,13 @@ pub fn select_acp_account_from_pool(
             if cooldown_account_ids.contains(&acc.id) {
                 return false;
             }
-            resolve_bound_proxy(store, acc).is_ok()
+            !settings.proxy_egress_enabled || resolve_bound_proxy(store, acc).is_ok()
         });
         if let Some(acc) = fallback {
             return Ok(acc.clone());
         }
         bail!(
-            "ACP 账号池暂无可用健康账号（请确认至少有 1 个未禁用/未受限、已绑定正常代理、且高于止损线 {}% 的账号）",
+            "ACP 账号池暂无可用健康账号（请确认至少有 1 个未禁用/未受限且高于止损线 {}% 的账号）",
             min_pct
         );
     }

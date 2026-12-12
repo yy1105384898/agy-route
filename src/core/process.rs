@@ -30,8 +30,8 @@ const SCRUB_ENV_PREFIXES: &[&str] = &[
 ];
 
 /// 返回所有待注入的 9 项进程级代理环境变量（大小写全覆 + `NODE_USE_ENV_PROXY=1`，防 Go / Node undici / Chromium 读取差异）。
-pub fn proxy_env_pairs(local_port: u16) -> Vec<(&'static str, String)> {
-    let url = format!("http://127.0.0.1:{local_port}");
+pub fn proxy_env_pairs_for_url(proxy_url: &str) -> Vec<(&'static str, String)> {
+    let url = proxy_url.to_string();
     let no_proxy = "localhost,127.0.0.1,::1".to_string();
     vec![
         ("HTTP_PROXY", url.clone()),
@@ -44,6 +44,51 @@ pub fn proxy_env_pairs(local_port: u16) -> Vec<(&'static str, String)> {
         ("no_proxy", no_proxy),
         ("NODE_USE_ENV_PROXY", "1".to_string()),
     ]
+}
+
+/// 返回所有待注入的 9 项进程级代理环境变量（本地桥接端口简写）。
+pub fn proxy_env_pairs(local_port: u16) -> Vec<(&'static str, String)> {
+    proxy_env_pairs_for_url(&format!("http://127.0.0.1:{local_port}"))
+}
+
+/// 生成可在当前平台终端中直接粘贴执行的环境变量片段（`proxy_url = None` 时输出清理代理变量的指令）。
+pub fn format_shell_env_snippet_for_url(proxy_url: Option<&str>, email: &str) -> String {
+    #[cfg(windows)]
+    {
+        match proxy_url {
+            Some(url) => format!(
+                "# agy-route proxy for {email}\n\
+                 $env:HTTP_PROXY = '{url}'\n\
+                 $env:HTTPS_PROXY = '{url}'\n\
+                 $env:ALL_PROXY = '{url}'\n\
+                 $env:NO_PROXY = '127.0.0.1,localhost,::1'\n"
+            ),
+            None => format!(
+                "# agy-route direct mode for {email} (账号代理出口已关闭，清理本地代理变量)\n\
+                 Remove-Item Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:http_proxy,Env:https_proxy,Env:all_proxy,Env:NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue\n"
+            ),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match proxy_url {
+            Some(url) => format!(
+                "# agy-route proxy for {email}\n\
+                 export HTTP_PROXY='{url}'\n\
+                 export HTTPS_PROXY='{url}'\n\
+                 export ALL_PROXY='{url}'\n\
+                 export http_proxy='{url}'\n\
+                 export https_proxy='{url}'\n\
+                 export all_proxy='{url}'\n\
+                 export NO_PROXY='127.0.0.1,localhost,::1'\n\
+                 export no_proxy='127.0.0.1,localhost,::1'\n"
+            ),
+            None => format!(
+                "# agy-route direct mode for {email} (账号代理出口已关闭，清理本地代理变量)\n\
+                 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NODE_USE_ENV_PROXY\n"
+            ),
+        }
+    }
 }
 
 /// 生成可在当前平台终端中直接粘贴执行的环境变量片段（Windows 输出 PowerShell，macOS/Linux 输出 POSIX `export`）。
@@ -74,16 +119,27 @@ pub fn format_posix_env_snippet(local_port: u16, email: &str) -> String {
     )
 }
 
+/// 生成可在 PowerShell 中直接粘贴执行的环境变量片段（`proxy_url = None` 时清理代理变量）。
+pub fn format_powershell_env_snippet_for_url(proxy_url: Option<&str>, email: &str) -> String {
+    match proxy_url {
+        Some(url) => format!(
+            "# agy-route proxy for {email}\n\
+             $env:HTTP_PROXY = '{url}'\n\
+             $env:HTTPS_PROXY = '{url}'\n\
+             $env:ALL_PROXY = '{url}'\n\
+             $env:NO_PROXY = '127.0.0.1,localhost,::1'\n"
+        ),
+        None => format!(
+            "# agy-route direct mode for {email} (账号代理出口已关闭，清理本地代理变量)\n\
+             Remove-Item Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:http_proxy,Env:https_proxy,Env:all_proxy,Env:NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue\n"
+        ),
+    }
+}
+
 /// 生成可在 PowerShell 中直接粘贴执行的环境变量片段。
 pub fn format_powershell_env_snippet(local_port: u16, email: &str) -> String {
     let url = format!("http://127.0.0.1:{local_port}");
-    format!(
-        "# agy-route isolated proxy for {email}\n\
-         $env:HTTP_PROXY = '{url}'\n\
-         $env:HTTPS_PROXY = '{url}'\n\
-         $env:ALL_PROXY = '{url}'\n\
-         $env:NO_PROXY = '127.0.0.1,localhost,::1'\n"
-    )
+    format_powershell_env_snippet_for_url(Some(&url), email)
 }
 
 /// 定位真正的官方 `agy` CLI 可执行文件：
@@ -168,6 +224,22 @@ pub struct IdeRuntimeStatus {
     pub running_exe: Option<PathBuf>,
     pub running_pids: Vec<u32>,
     pub managed_port: Option<u16>,
+}
+
+/// 按当前设置检查运行中 Antigravity 客户端的托管状态：
+/// 当关闭账号代理出口且未配置前置跳板（纯直连/系统网络）时，不再强求 `--proxy-server=127.0.0.1:18921`。
+pub fn inspect_ide_runtime_for_settings(
+    target: SwitchTarget,
+    settings: &AppSettings,
+) -> IdeRuntimeStatus {
+    let mut status = inspect_ide_runtime(target, settings.ide_router_port);
+    if status.running
+        && !settings.proxy_egress_enabled
+        && settings.default_local_hop.trim().is_empty()
+    {
+        status.managed = true;
+    }
+    status
 }
 
 /// 检查当前运行的 Antigravity 客户端是否经过免 TUN 路由托管（零外网流量）。
@@ -709,19 +781,31 @@ pub fn close_desktop_processes(target: SwitchTarget, timeout_secs: u64) -> Resul
     Ok(initial_count)
 }
 
-/// 仅对新拉起的桌面端进程清洗残留环境并注入 8 项代理变量、`--proxy-server`、`--remote-debugging-port=0` 与可选 `GODEBUG=http2client=0`。
+/// 仅对新拉起的桌面端进程清洗残留环境并注入代理参数、`--remote-debugging-port=0` 与可选 `GODEBUG=http2client=0`。
 pub fn launch_desktop_with_proxy(
     target: SwitchTarget,
     local_port: u16,
     settings: &AppSettings,
 ) -> Result<PathBuf> {
-    launch_desktop_with_proxy_args(target, local_port, settings, &[])
+    launch_desktop_with_optional_proxy_args(target, Some(local_port), settings, &[])
 }
 
 /// 带附加命令行参数（如工作区目录/文件路径透传）免 TUN 拉起 Antigravity。
 pub fn launch_desktop_with_proxy_args(
     target: SwitchTarget,
     local_port: u16,
+    settings: &AppSettings,
+    extra_args: &[String],
+) -> Result<PathBuf> {
+    launch_desktop_with_optional_proxy_args(target, Some(local_port), settings, extra_args)
+}
+
+/// 可选本地代理端口拉起 Antigravity 桌面端：
+/// - `Some(port)`：注入 `--proxy-server=http://127.0.0.1:<port>` 与 9 项进程级代理环境变量；
+/// - `None`：清理残留代理环境变量，不注入 `--proxy-server`，交由系统网络 / Clash TUN 直接接管。
+pub fn launch_desktop_with_optional_proxy_args(
+    target: SwitchTarget,
+    local_port: Option<u16>,
     settings: &AppSettings,
     extra_args: &[String],
 ) -> Result<PathBuf> {
@@ -737,29 +821,41 @@ pub fn launch_desktop_with_proxy_args(
         cmd.current_dir(parent);
     }
 
-    // 清洗可能来自嵌套环境或插件的脏变量
+    // 清洗可能来自嵌套环境或插件的脏变量；直连无代理模式同时清理历史代理环境变量防止残留套娃
     for (k, v) in std::env::vars() {
         let upper = k.to_ascii_uppercase();
+        let scrub_proxy = local_port.is_none()
+            && matches!(
+                upper.as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
+            );
         if SCRUB_ENV_EXACT.contains(&upper.as_str())
             || SCRUB_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
             || (!settings.ide_force_http1 && upper == "GODEBUG" && v.trim() == "http2client=0")
+            || scrub_proxy
         {
             cmd.env_remove(&k);
         }
     }
 
     cmd.arg("--remote-debugging-port=0");
-    cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
-    cmd.arg("--disable-quic");
-    cmd.arg(format!("--proxy-server=http://127.0.0.1:{local_port}"));
-    cmd.arg("--proxy-bypass-list=localhost;127.0.0.1;[::1]");
-    cmd.arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE ::1");
+    if let Some(port) = local_port {
+        cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+        cmd.arg("--disable-quic");
+        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"));
+        cmd.arg("--proxy-bypass-list=localhost;127.0.0.1;[::1]");
+        cmd.arg(
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE ::1",
+        );
+    }
     let safe_extra = sanitize_ide_launch_args(extra_args)?;
     for arg in safe_extra {
         cmd.arg(arg);
     }
-    for (k, v) in proxy_env_pairs(local_port) {
-        cmd.env(k, v);
+    if let Some(port) = local_port {
+        for (k, v) in proxy_env_pairs(port) {
+            cmd.env(k, v);
+        }
     }
     if settings.ide_force_http1 {
         cmd.env("GODEBUG", "http2client=0");
@@ -1167,8 +1263,19 @@ pub fn launch_agy_terminal_window(
     auto_continue: bool,
     settings: &AppSettings,
 ) -> Result<()> {
+    let url = format!("http://127.0.0.1:{local_port}");
+    launch_agy_terminal_window_with_proxy(email, Some(&url), auto_continue, settings)
+}
+
+/// 弹出新终端窗口启动 `agy`：支持显式代理 URL（如本地桥接或前置代理），传 `None` 时清理代理变量走系统网络/直连。
+pub fn launch_agy_terminal_window_with_proxy(
+    email: &str,
+    proxy_url: Option<&str>,
+    auto_continue: bool,
+    settings: &AppSettings,
+) -> Result<()> {
     let agy_exe = find_agy_executable(settings);
-    let proxy_url = format!("http://127.0.0.1:{local_port}");
+    let proxy_clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
     let workdir = if !settings.default_workspace_dir.trim().is_empty()
         && Path::new(settings.default_workspace_dir.trim()).is_dir()
     {
@@ -1189,17 +1296,29 @@ pub fn launch_agy_terminal_window(
     {
         let cd_q = posix_single_quote_escape(&workdir);
         let agy_q = posix_single_quote_escape(&agy_exe.to_string_lossy());
-        let proxy_q = posix_single_quote_escape(&proxy_url);
-        let banner_q = posix_single_quote_escape(&format!(
-            "[agy-route] Account: {email} | Proxy: {proxy_url}"
-        ));
         let cont_flag = if auto_continue { " --continue" } else { "" };
+        let (env_stmt, banner_text) = match proxy_clean {
+            Some(url) => {
+                let proxy_q = posix_single_quote_escape(url);
+                (
+                    format!(
+                        "export HTTP_PROXY={proxy_q} HTTPS_PROXY={proxy_q} ALL_PROXY={proxy_q} \
+                         http_proxy={proxy_q} https_proxy={proxy_q} all_proxy={proxy_q} \
+                         NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' \
+                         NODE_USE_ENV_PROXY=1"
+                    ),
+                    format!("[agy-route] Account: {email} | Proxy: {url}"),
+                )
+            }
+            None => (
+                "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NODE_USE_ENV_PROXY"
+                    .to_string(),
+                format!("[agy-route] Account: {email} | Proxy: direct/system"),
+            ),
+        };
+        let banner_q = posix_single_quote_escape(&banner_text);
         let shell_cmd = format!(
-            "cd {cd_q} && \
-             export HTTP_PROXY={proxy_q} HTTPS_PROXY={proxy_q} ALL_PROXY={proxy_q} \
-             http_proxy={proxy_q} https_proxy={proxy_q} all_proxy={proxy_q} \
-             NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' \
-             NODE_USE_ENV_PROXY=1 && \
+            "cd {cd_q} && {env_stmt} && \
              printf '\\033[36m%s\\033[0m\\n' {banner_q} && \
              {agy_q}{cont_flag}"
         );
@@ -1226,26 +1345,40 @@ pub fn launch_agy_terminal_window(
     #[cfg(not(target_os = "macos"))]
     {
         let agy_str = ps_single_quote_escape(&agy_exe.to_string_lossy());
+        let title_suffix = proxy_clean
+            .map(|u| u.trim_start_matches("http://").trim_start_matches("https://"))
+            .unwrap_or("direct");
         // wt.exe 的 --title 若包含 `;` 也会触发子命令切分，因此替换掉分号
-        let title = format!("agy · {email} · 127.0.0.1:{local_port}").replace(';', " ");
+        let title = format!("agy · {email} · {title_suffix}").replace(';', " ");
         let title_ps = ps_single_quote_escape(&title);
         let email_ps = ps_single_quote_escape(email);
         let agy_args = if auto_continue { " --continue" } else { "" };
 
-        let ps_script = format!(
-            "$Host.UI.RawUI.WindowTitle = '{title_ps}'\n\
-             $env:HTTP_PROXY = '{proxy_url}'\n\
-             $env:HTTPS_PROXY = '{proxy_url}'\n\
-             $env:ALL_PROXY = '{proxy_url}'\n\
-             $env:http_proxy = '{proxy_url}'\n\
-             $env:https_proxy = '{proxy_url}'\n\
-             $env:all_proxy = '{proxy_url}'\n\
-             $env:NO_PROXY = '127.0.0.1,localhost,::1'\n\
-             $env:no_proxy = '127.0.0.1,localhost,::1'\n\
-             $env:NODE_USE_ENV_PROXY = '1'\n\
-             Write-Host '[agy-route] Account: {email_ps} | Proxy: {proxy_url}' -ForegroundColor Cyan\n\
-             & '{agy_str}'{agy_args}"
-        );
+        let ps_script = match proxy_clean {
+            Some(url) => {
+                let url_ps = ps_single_quote_escape(url);
+                format!(
+                    "$Host.UI.RawUI.WindowTitle = '{title_ps}'\n\
+                     $env:HTTP_PROXY = '{url_ps}'\n\
+                     $env:HTTPS_PROXY = '{url_ps}'\n\
+                     $env:ALL_PROXY = '{url_ps}'\n\
+                     $env:http_proxy = '{url_ps}'\n\
+                     $env:https_proxy = '{url_ps}'\n\
+                     $env:all_proxy = '{url_ps}'\n\
+                     $env:NO_PROXY = '127.0.0.1,localhost,::1'\n\
+                     $env:no_proxy = '127.0.0.1,localhost,::1'\n\
+                     $env:NODE_USE_ENV_PROXY = '1'\n\
+                     Write-Host '[agy-route] Account: {email_ps} | Proxy: {url_ps}' -ForegroundColor Cyan\n\
+                     & '{agy_str}'{agy_args}"
+                )
+            }
+            None => format!(
+                "$Host.UI.RawUI.WindowTitle = '{title_ps}'\n\
+                 Remove-Item Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:http_proxy,Env:https_proxy,Env:all_proxy,Env:NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue\n\
+                 Write-Host '[agy-route] Account: {email_ps} | Proxy: direct/system' -ForegroundColor Cyan\n\
+                 & '{agy_str}'{agy_args}"
+            ),
+        };
         let encoded = encode_powershell_utf16le(&ps_script);
 
         // 优先使用 Windows Terminal (`wt.exe`)，使用 -EncodedCommand 保证命令行不含任何分号，严格只开 1 个标签页
@@ -1282,22 +1415,46 @@ pub fn launch_agy_terminal_window(
     }
 }
 
-/// 在当前终端同步执行带专属代理环境的 `agy.exe`（用于 CLI 模式 `ag-switch use <号> [-c]`）。
-pub fn exec_agy_inline(
-    local_port: u16,
+/// 在当前终端同步执行 `agy`（可选注入代理 URL；传 `None` 时清理工具代理变量走系统网络/直连）。
+pub fn exec_agy_inline_with_proxy(
+    proxy_url: Option<&str>,
     extra_args: &[String],
     settings: &AppSettings,
 ) -> Result<i32> {
     let agy_exe = find_agy_executable(settings);
     let mut cmd = Command::new(&agy_exe);
-    for (k, v) in proxy_env_pairs(local_port) {
-        cmd.env(k, v);
+    if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        for (k, v) in proxy_env_pairs_for_url(url) {
+            cmd.env(k, v);
+        }
+    } else {
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "NODE_USE_ENV_PROXY",
+        ] {
+            cmd.env_remove(k);
+        }
     }
     cmd.args(extra_args);
     let status = cmd
         .status()
         .with_context(|| format!("执行 {} 失败", agy_exe.display()))?;
     Ok(status.code().unwrap_or(0))
+}
+
+/// 在当前终端同步执行带专属代理环境的 `agy.exe`（用于 CLI 模式 `ag-switch use <号> [-c]`）。
+pub fn exec_agy_inline(
+    local_port: u16,
+    extra_args: &[String],
+    settings: &AppSettings,
+) -> Result<i32> {
+    let url = format!("http://127.0.0.1:{local_port}");
+    exec_agy_inline_with_proxy(Some(&url), extra_args, settings)
 }
 
 /// 过滤 IDE 启动透传参数：只允许工作区目录/文件路径，严禁以 `-` 开头的 Electron/Chromium 危险标志（如 `--gpu-launcher`/`--proxy-server`）。

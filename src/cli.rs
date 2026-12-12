@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::bridge::probe::probe_node_via_bridge;
+use crate::bridge::probe::{ProxyTarget, probe_node_via_bridge};
 use crate::bridge::{BridgeManager, detect_local_proxy_candidates};
 use crate::cli_style::{ColumnSpec, Table, Theme, format_bytes, pad_right_visible, truncate_plain};
 use crate::core::autostart::autostart_status;
 use crate::core::browser::{
-    APPEAL_URL, detect_camoufox, install_camoufox_from_github, launch_account_browser_with_addons,
+    APPEAL_URL, detect_camoufox, install_camoufox_from_github, launch_account_browser_for_target,
     list_running_browser_profiles, sync_browser_profiles_from_registry,
 };
 use crate::core::cli_shims::{
@@ -18,6 +18,10 @@ use crate::core::cli_shims::{
     sync_cli_shims_if_installed, uninstall_cli_shims,
 };
 use crate::core::discovery::detect_antigravity;
+use crate::core::exporter::{
+    ExportFormat, ExportScope, filter_accounts_for_export, serialize_accounts_export,
+    write_accounts_export_file,
+};
 use crate::core::fingerprint::restore_baseline;
 use crate::core::gemini_bridge::{
     GeminiBridgeSupervisor, add_bridge_workspace, approve_pairing_code, detect_firefox_addon_dir,
@@ -33,9 +37,10 @@ use crate::core::importer::{
 use crate::core::keyring_win::capture_current_keyring_account;
 use crate::core::models::{AppSettings, BridgeMode, GEMINI_WEB_APP_URL, SwitchTarget};
 use crate::core::process::{
-    exec_agy_inline, format_powershell_env_snippet, format_shell_env_snippet, ide_shortcut_path,
-    ide_start_menu_shortcut_path, inspect_ide_runtime, install_ide_shortcut,
-    is_ide_shortcut_installed, launch_desktop_with_proxy, remove_ide_shortcut,
+    exec_agy_inline_with_proxy, format_powershell_env_snippet_for_url,
+    format_shell_env_snippet_for_url, ide_shortcut_path, ide_start_menu_shortcut_path,
+    inspect_ide_runtime_for_settings, install_ide_shortcut, is_ide_shortcut_installed,
+    launch_desktop_with_optional_proxy_args, proxy_env_pairs_for_url, remove_ide_shortcut,
 };
 use crate::core::storage::Store;
 use crate::core::switcher::{
@@ -141,6 +146,7 @@ async fn dispatch_cli(sub: &str, rest: &[String]) -> Result<i32> {
         "bridge" | "gemini-bridge" => cmd_gemini_bridge(rest).await,
         "proxy" => cmd_proxy(rest).await,
         "import" => cmd_import(rest),
+        "export" => cmd_export(rest),
         "capture" => cmd_capture(),
         "autostart" => cmd_autostart(rest),
         "restore-baseline" => cmd_restore_baseline(),
@@ -210,6 +216,7 @@ fn print_help() {
         (
             "出口代理池",
             &[
+                ("proxy egress <on|off|status>", "开启/关闭账号代理出口（关闭时清理节点代理走前置代理与现存分流）"),
                 ("proxy status [--up] [--json]", "查看本地桥接端口监听、出口 IP 与送中状态"),
                 ("proxy probe <名称|端口>", "单节点探测出口 IP 与 Google 送中状态"),
                 ("proxy import <relays.json|txt>", "批量导入出口代理节点"),
@@ -242,10 +249,14 @@ fn print_help() {
         (
             "入库与系统维护",
             &[
-                ("add-rt <代理名|端口> <refresh_token>", "经指定出口验证 RT 并自动识别邮箱入库（免浏览器）"),
+                ("add-rt <代理名|端口|auto> <refresh_token>", "经指定出口（或关闭代理出口时传 auto 走前置代理）验证 RT 并自动识别邮箱入库"),
                 (
                     "import <文件|目录|--cockpit|--antigravity-tools>",
                     "导入 Cockpit Tools / Antigravity Tools / 历史账号凭据（仅落盘，不并发刷号）",
+                ),
+                (
+                    "export [--format json|text] [--account <...>] [--ok] [-o <路径>]",
+                    "导出账号明文凭证（JSON 完整含设备指纹 / 文本 email----refresh_token）",
                 ),
                 ("capture", "捕获当前 Windows Keyring 登录账号"),
                 ("autostart <on|off|status>", "开启/关闭 Windows 开机自启（托盘守护 18921）"),
@@ -393,18 +404,23 @@ fn cmd_list(rest: &[String]) -> Result<i32> {
             .bound_proxy_id
             .as_deref()
             .and_then(|pid| proxies.iter().find(|p| p.id == pid));
-        let (proxy_plain, proxy_cell) = match bound_proxy {
-            Some(p) => {
-                let s = format!("{} (:{} )", p.name, p.effective_port()).replace(" )", ")");
-                let styled = format!(
-                    "{} {}",
-                    p.name,
-                    theme.dim(&format!("(:{})", p.effective_port()))
-                );
-                (s, styled)
+        let (proxy_plain, proxy_cell) = if !settings.proxy_egress_enabled {
+            let lbl = ProxyTarget::from_hop_setting(&settings.default_local_hop).display_label();
+            (lbl.clone(), theme.dim(&lbl))
+        } else {
+            match bound_proxy {
+                Some(p) => {
+                    let s = format!("{} (:{} )", p.name, p.effective_port()).replace(" )", ")");
+                    let styled = format!(
+                        "{} {}",
+                        p.name,
+                        theme.dim(&format!("(:{})", p.effective_port()))
+                    );
+                    (s, styled)
+                }
+                None if a.bound_proxy_id.is_some() => ("缺失".into(), theme.red("缺失")),
+                None => ("未绑定".into(), theme.dim("未绑定")),
             }
-            None if a.bound_proxy_id.is_some() => ("缺失".into(), theme.red("缺失")),
-            None => ("未绑定".into(), theme.dim("未绑定")),
         };
 
         let status_plain = if a.disabled {
@@ -546,9 +562,13 @@ fn cmd_current(rest: &[String]) -> Result<i32> {
     let acc = email
         .as_deref()
         .and_then(|e| store.find_account_by_email(e).ok().flatten());
-    let proxy = acc
-        .as_ref()
-        .and_then(|a| resolve_bound_proxy(&store, a).ok());
+    let proxy = if settings.proxy_egress_enabled {
+        acc.as_ref().and_then(|a| resolve_bound_proxy(&store, a).ok())
+    } else {
+        None
+    };
+    let egress_target_label =
+        ProxyTarget::from_hop_setting(&settings.default_local_hop).display_label();
 
     if json_mode {
         println!(
@@ -558,6 +578,12 @@ fn cmd_current(rest: &[String]) -> Result<i32> {
                 "agy_installation_id": inst,
                 "tier": acc.as_ref().map(|a| a.tier_label()),
                 "alias": acc.as_ref().and_then(|a| if a.cli_alias.is_empty() { None } else { Some(a.cli_alias.clone()) }),
+                "proxy_egress_enabled": settings.proxy_egress_enabled,
+                "egress_target": if settings.proxy_egress_enabled {
+                    proxy.as_ref().map(|p| p.name.clone())
+                } else {
+                    Some(egress_target_label.clone())
+                },
                 "bound_proxy": proxy.as_ref().map(|p| serde_json::json!({
                     "name": p.name,
                     "port": p.effective_port(),
@@ -587,23 +613,32 @@ fn cmd_current(rest: &[String]) -> Result<i32> {
         14,
         &theme.dim(inst.as_deref().unwrap_or("-")),
     );
-    let proxy_val = match &proxy {
-        Some(p) => {
-            let ip_part = p
-                .last_egress_ip
-                .as_deref()
-                .map(|ip| format!(" · {}", theme.dim(ip)))
-                .unwrap_or_default();
-            format!(
-                "{} {} {}{ip_part}",
-                theme.green(&p.name),
-                theme.dim("→"),
-                theme.cyan(&format!("http://127.0.0.1:{}", p.effective_port()))
-            )
+    let proxy_val = if !settings.proxy_egress_enabled {
+        format!(
+            "{} {} {}",
+            theme.dim_badge("代理出口已关闭"),
+            theme.dim("→"),
+            theme.cyan(&egress_target_label)
+        )
+    } else {
+        match &proxy {
+            Some(p) => {
+                let ip_part = p
+                    .last_egress_ip
+                    .as_deref()
+                    .map(|ip| format!(" · {}", theme.dim(ip)))
+                    .unwrap_or_default();
+                format!(
+                    "{} {} {}{ip_part}",
+                    theme.green(&p.name),
+                    theme.dim("→"),
+                    theme.cyan(&format!("http://127.0.0.1:{}", p.effective_port()))
+                )
+            }
+            None => theme.warn_badge("未绑定专属出口"),
         }
-        None => theme.warn_badge("未绑定专属出口"),
     };
-    theme.print_kv("专属出口", 14, &proxy_val);
+    theme.print_kv("出站代理", 14, &proxy_val);
     if let Some(a) = &acc {
         theme.print_kv("配额摘要", 14, &format_quota_cell(a, theme));
     }
@@ -617,12 +652,24 @@ fn cmd_env(rest: &[String]) -> Result<i32> {
         .find(|a| !a.starts_with('-'))
         .ok_or_else(|| anyhow::anyhow!("用法: agy-route env <序号|邮箱> [--pwsh]"))?;
     let store = Store::open_default()?;
+    let settings = store.load_settings()?;
     let acc = resolve_account_query(&store, query)?;
-    let proxy = resolve_bound_proxy(&store, &acc)?;
-    if force_ps {
-        print!("{}", format_powershell_env_snippet(proxy.effective_port(), &acc.email));
+    let proxy_url = if settings.proxy_egress_enabled {
+        let proxy = resolve_bound_proxy(&store, &acc)?;
+        Some(format!("http://127.0.0.1:{}", proxy.effective_port()))
+    } else if !settings.default_local_hop.trim().is_empty() {
+        if is_port_listening(settings.ide_router_port) {
+            Some(format!("http://127.0.0.1:{}", settings.ide_router_port))
+        } else {
+            ProxyTarget::from_hop_setting(&settings.default_local_hop).reqwest_proxy_url()
+        }
     } else {
-        print!("{}", format_shell_env_snippet(proxy.effective_port(), &acc.email));
+        None
+    };
+    if force_ps {
+        print!("{}", format_powershell_env_snippet_for_url(proxy_url.as_deref(), &acc.email));
+    } else {
+        print!("{}", format_shell_env_snippet_for_url(proxy_url.as_deref(), &acc.email));
     }
     Ok(0)
 }
@@ -829,7 +876,7 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
         }
         let accounts = store.list_accounts()?;
         let proxies = store.list_proxies()?;
-        let candidates = crate::core::autoswitch::rank_auto_switch_candidates_with_order(
+        let candidates = crate::core::autoswitch::rank_auto_switch_candidates_with_egress(
             &accounts,
             &proxies,
             None,
@@ -841,6 +888,8 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
             settings.auto_switch_trigger_pct,
             &settings.auto_switch_order,
             settings.auto_switch_fallback_pool,
+            settings.proxy_egress_enabled,
+            &settings.default_local_hop,
             chrono::Utc::now().timestamp(),
         );
         let best = candidates.into_iter().next().ok_or_else(|| {
@@ -883,7 +932,9 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
         if acc.quota.as_ref().is_some_and(|q| q.is_banned()) {
             bail!("账号 {} 已被标记为封禁，已阻断终端启动", acc.email);
         }
-        let _ = resolve_bound_proxy(&store, &acc)?;
+        if settings.proxy_egress_enabled {
+            let _ = resolve_bound_proxy(&store, &acc)?;
+        }
         acc
     } else {
         let email = active_email.as_deref().ok_or_else(|| {
@@ -901,59 +952,88 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
         acc
     };
 
-    let proxy = resolve_bound_proxy(&store, &account)?;
-
-    // 选路语义：
-    // - 无参 `agyr` / `agyr next`：跟随主账号，优先复用 :18921 动态路由（与 IDE 完全同步、享三栏分流）；
-    // - 指定别名 `agyr-<别名>` / `agyr --alias`：视作完全独立隔离会话，强制走专属 :109XX（绝不走 :18921，不参与主切号）。
     let isolated_alias_mode = requested_alias.is_some();
-    let mut use_ide_router = false;
-    let mut ide_router_port = settings.ide_router_port;
-    let mut ide_route_mode = settings.ide_route_mode.clone();
-    if !isolated_alias_mode {
-        if let Ok((200, body)) =
-            daemon_http_request(settings.control_port, "GET", "/api/ide/status", None, 3)
-        {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
-                let listening = v["ide_router"]["listening"].as_bool() == Some(true);
-                let router_acc_id = v["ide_router"]["account_id"].as_str();
-                if listening && router_acc_id == Some(account.id.as_str()) {
-                    use_ide_router = true;
-                    if let Some(p) = v["ide_router"]["port"].as_u64() {
-                        ide_router_port = p as u16;
-                    }
-                    if let Some(m) = v["ide_router"]["route_mode"].as_str() {
-                        ide_route_mode = m.to_string();
+    let (proxy_url_opt, http_target, proxy_label, mode_label): (
+        Option<String>,
+        ProxyTarget,
+        String,
+        String,
+    ) = if !settings.proxy_egress_enabled {
+        let hop_target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+        if !settings.default_local_hop.trim().is_empty() && is_port_listening(settings.ide_router_port) {
+            let p = settings.ide_router_port;
+            (
+                Some(format!("http://127.0.0.1:{p}")),
+                ProxyTarget::LocalPort(p),
+                hop_target.display_label(),
+                format!(":{p} · 前置分流"),
+            )
+        } else if let Some(u) = hop_target.reqwest_proxy_url() {
+            let lbl = hop_target.display_label();
+            (Some(u), hop_target, lbl, "前置代理".to_string())
+        } else {
+            (None, ProxyTarget::Direct, "本机直连".to_string(), "代理出口已关闭".to_string())
+        }
+    } else {
+        let proxy = resolve_bound_proxy(&store, &account)?;
+
+        // 选路语义：
+        // - 无参 `agyr` / `agyr next`：跟随主账号，优先复用 :18921 动态路由（与 IDE 完全同步、享三栏分流）；
+        // - 指定别名 `agyr-<别名>` / `agyr --alias`：视作完全独立隔离会话，强制走专属 :109XX（绝不走 :18921，不参与主切号）。
+        let mut use_ide_router = false;
+        let mut ide_router_port = settings.ide_router_port;
+        let mut ide_route_mode = settings.ide_route_mode.clone();
+        if !isolated_alias_mode {
+            if let Ok((200, body)) =
+                daemon_http_request(settings.control_port, "GET", "/api/ide/status", None, 3)
+            {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    let listening = v["ide_router"]["listening"].as_bool() == Some(true);
+                    let router_acc_id = v["ide_router"]["account_id"].as_str();
+                    if listening && router_acc_id == Some(account.id.as_str()) {
+                        use_ide_router = true;
+                        if let Some(p) = v["ide_router"]["port"].as_u64() {
+                            ide_router_port = p as u16;
+                        }
+                        if let Some(m) = v["ide_router"]["route_mode"].as_str() {
+                            ide_route_mode = m.to_string();
+                        }
                     }
                 }
             }
         }
-    }
 
-    let (chosen_port, mode_label) = if use_ide_router {
-        let m = if ide_route_mode.eq_ignore_ascii_case("global") {
-            "全局路由"
+        let (chosen_port, m_label) = if use_ide_router {
+            let m = if ide_route_mode.eq_ignore_ascii_case("global") {
+                "全局路由"
+            } else {
+                "三栏分流"
+            };
+            (ide_router_port, m)
         } else {
-            "三栏分流"
-        };
-        (ide_router_port, m)
-    } else {
-        let single_port = proxy.effective_port();
-        if !is_port_listening(single_port) {
-            let _ = daemon_http_request(settings.control_port, "POST", "/api/reload", None, 4);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline && !is_port_listening(single_port) {
-                std::thread::sleep(Duration::from_millis(120));
+            let single_port = proxy.effective_port();
+            if !is_port_listening(single_port) {
+                let _ = daemon_http_request(settings.control_port, "POST", "/api/reload", None, 4);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && !is_port_listening(single_port) {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
             }
-        }
-        if !is_port_listening(single_port) {
-            bail!(
-                "账号 {} 专属桥接端口 127.0.0.1:{single_port} ({}) 未监听，已 Fail-Closed 阻断启动",
-                account.email,
-                proxy.name
-            );
-        }
-        (single_port, "独立单号隔离")
+            if !is_port_listening(single_port) {
+                bail!(
+                    "账号 {} 专属桥接端口 127.0.0.1:{single_port} ({}) 未监听，已 Fail-Closed 阻断启动",
+                    account.email,
+                    proxy.name
+                );
+            }
+            (single_port, "独立单号隔离")
+        };
+        (
+            Some(format!("http://127.0.0.1:{chosen_port}")),
+            ProxyTarget::LocalPort(chosen_port),
+            proxy.name.clone(),
+            format!(":{chosen_port} · {m_label}"),
+        )
     };
 
     // 指定别名启动且目标账号与当前主号不同时：预刷新 Token 并采用短时 RAII 借还 Keyring，
@@ -966,7 +1046,7 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
             || active_inst.as_deref() != Some(account.device_profile.agy_installation_id.as_str()));
     if need_temp_lease {
         if let Ok((fresh, refreshed)) =
-            crate::core::oauth::ensure_fresh_token_via_bridge(&account.token, chosen_port).await
+            crate::core::oauth::ensure_fresh_token_via_target(&account.token, &http_target).await
         {
             if refreshed {
                 account.token = fresh;
@@ -988,8 +1068,8 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
         err_theme.bold(&account.email),
         err_theme.bold_cyan(&format!("[{}]", account.tier_label())),
         err_theme.dim("→"),
-        err_theme.green(&proxy.name),
-        err_theme.dim(&format!("(:{chosen_port} · {mode_label})")),
+        err_theme.green(&proxy_label),
+        err_theme.dim(&format!("({mode_label})")),
         format!("{} {quota_brief}", err_theme.dim("·"))
     );
 
@@ -1009,8 +1089,22 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
         )?;
         let agy_exe = crate::core::process::find_agy_executable(&settings);
         let mut cmd = std::process::Command::new(&agy_exe);
-        for (k, v) in crate::core::process::proxy_env_pairs(chosen_port) {
-            cmd.env(k, v);
+        if let Some(ref url) = proxy_url_opt {
+            for (k, v) in proxy_env_pairs_for_url(url) {
+                cmd.env(k, v);
+            }
+        } else {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "NODE_USE_ENV_PROXY",
+            ] {
+                cmd.env_remove(k);
+            }
         }
         cmd.env("AGY_ROUTE_CLI_MODE", "isolated");
         cmd.args(&pass_args);
@@ -1037,7 +1131,7 @@ async fn cmd_run_agy(rest: &[String]) -> Result<i32> {
         return Ok(status.code().unwrap_or(0));
     }
 
-    exec_agy_inline(chosen_port, &pass_args, &settings)
+    exec_agy_inline_with_proxy(proxy_url_opt.as_deref(), &pass_args, &settings)
 }
 
 fn cmd_statusline(rest: &[String]) -> Result<i32> {
@@ -1318,7 +1412,7 @@ async fn cmd_ide(rest: &[String]) -> Result<i32> {
         "doctor" => {
             let json_mode = has_flag(rest, "--json");
             let detected = detect_antigravity(SwitchTarget::Classic, &settings);
-            let runtime = inspect_ide_runtime(SwitchTarget::Classic, settings.ide_router_port);
+            let runtime = inspect_ide_runtime_for_settings(SwitchTarget::Classic, &settings);
             let local_hops = detect_local_proxy_candidates().await;
             let camoufox = detect_camoufox(&settings, store.data_dir());
             let auto_st = autostart_status();
@@ -1354,6 +1448,7 @@ async fn cmd_ide(rest: &[String]) -> Result<i32> {
                             "version": camoufox.version,
                             "executable": camoufox.executable,
                         },
+                        "proxy_egress_enabled": settings.proxy_egress_enabled,
                         "default_local_hop": settings.default_local_hop,
                         "local_proxy_candidates": local_hops.iter().map(|h| serde_json::json!({
                             "addr": h.addr,
@@ -1523,6 +1618,19 @@ async fn cmd_ide(rest: &[String]) -> Result<i32> {
                 }
             );
 
+            let egress_line = if settings.proxy_egress_enabled {
+                format!("账号代理出口  {}", theme.green("已开启（独立节点桥接）"))
+            } else {
+                let target =
+                    ProxyTarget::from_hop_setting(&settings.default_local_hop).display_label();
+                format!(
+                    "账号代理出口  {} {}",
+                    theme.yellow("已关闭"),
+                    theme.dim(&format!("（已清理节点代理，走 {target}）"))
+                )
+            };
+            println!("  {}", theme.info_line(&egress_line));
+
             let hop_label = if settings.default_local_hop.trim().is_empty() {
                 theme.dim("直连远端代理（未配置前置 hop）")
             } else {
@@ -1655,21 +1763,39 @@ async fn cmd_ide(rest: &[String]) -> Result<i32> {
                         }
                     ),
                 );
-                let route_email = r["account_email"].as_str().unwrap_or("未绑定 (Fail-Closed)");
-                let route_proxy = r["proxy_name"].as_str().unwrap_or("-");
-                let route_ip = r["egress_ip"].as_str().unwrap_or("-");
-                let gen_num = r["generation"].as_u64().unwrap_or(0);
-                theme.print_kv(
-                    "当前路由目标",
-                    14,
-                    &format!(
-                        "{} {} {} {}",
-                        theme.bold(route_email),
-                        theme.dim("→"),
-                        theme.green(route_proxy),
-                        theme.dim(&format!("({route_ip} · 代际 #{gen_num})"))
-                    ),
-                );
+                let egress_on = v["proxy_egress_enabled"]
+                    .as_bool()
+                    .unwrap_or(settings.proxy_egress_enabled);
+                if !egress_on {
+                    let target = ProxyTarget::from_hop_setting(&settings.default_local_hop)
+                        .display_label();
+                    theme.print_kv(
+                        "当前路由目标",
+                        14,
+                        &format!(
+                            "{} {} {}",
+                            theme.dim_badge("代理出口已关闭"),
+                            theme.dim("→"),
+                            theme.cyan(&target)
+                        ),
+                    );
+                } else {
+                    let route_email = r["account_email"].as_str().unwrap_or("未绑定 (Fail-Closed)");
+                    let route_proxy = r["proxy_name"].as_str().unwrap_or("-");
+                    let route_ip = r["egress_ip"].as_str().unwrap_or("-");
+                    let gen_num = r["generation"].as_u64().unwrap_or(0);
+                    theme.print_kv(
+                        "当前路由目标",
+                        14,
+                        &format!(
+                            "{} {} {} {}",
+                            theme.bold(route_email),
+                            theme.dim("→"),
+                            theme.green(route_proxy),
+                            theme.dim(&format!("({route_ip} · 代际 #{gen_num})"))
+                        ),
+                    );
+                }
 
                 theme.print_section("流量与最近命中");
                 let active_c = r["active_conns"].as_u64().unwrap_or(0);
@@ -1813,7 +1939,7 @@ async fn cmd_ide(rest: &[String]) -> Result<i32> {
                 let accounts = store.list_accounts()?;
                 let proxies = store.list_proxies()?;
                 let (active_email, _) = detect_active_system_state(&settings);
-                let ranked = crate::core::autoswitch::rank_auto_switch_candidates_with_order(
+                let ranked = crate::core::autoswitch::rank_auto_switch_candidates_with_egress(
                     &accounts,
                     &proxies,
                     None,
@@ -1827,6 +1953,8 @@ async fn cmd_ide(rest: &[String]) -> Result<i32> {
                     settings.auto_switch_trigger_pct,
                     &settings.auto_switch_order,
                     settings.auto_switch_fallback_pool,
+                    settings.proxy_egress_enabled,
+                    &settings.default_local_hop,
                     chrono::Utc::now().timestamp(),
                 );
                 if ranked.is_empty() {
@@ -1985,16 +2113,21 @@ async fn cmd_use(rest: &[String]) -> Result<i32> {
     }
 
     let acc = resolve_account_query(&store, &query)?;
-    let proxy = resolve_bound_proxy(&store, &acc)?;
 
-    // 若后台托盘守护或外部 108XX 已监听该端口，则直接复用；否则在本次 CLI 进程生命周期内临时托管该单端口
+    // 若开启账号代理出口且本地端口未监听，则在本次 CLI 进程生命周期内临时托管该单端口；
+    // 若已关闭账号代理出口，则直接走前置代理或本机直连，不拉起 :109XX 桥接。
     let bridge = BridgeManager::new();
-    let eff_port = proxy.effective_port();
-    let hosted_locally = if is_port_listening(eff_port) {
-        false
+    let hosted_locally = if settings.proxy_egress_enabled {
+        let proxy = resolve_bound_proxy(&store, &acc)?;
+        let eff_port = proxy.effective_port();
+        if is_port_listening(eff_port) {
+            false
+        } else {
+            bridge.ensure_node_running(&proxy).await?;
+            true
+        }
     } else {
-        bridge.ensure_node_running(&proxy).await?;
-        true
+        false
     };
 
     // 写凭据与指纹（launch_after_switch=false，因为 CLI 模式下需要直接 inline 执行 agy）
@@ -2011,18 +2144,36 @@ async fn cmd_use(rest: &[String]) -> Result<i32> {
     )
     .await?;
 
-    println!(
-        "[agy-route] 已切换至 {} ({}) | 本地代理 http://127.0.0.1:{}",
-        outcome.email, outcome.proxy_name, outcome.local_port
-    );
+    let proxy_url_opt = if outcome.local_port > 0 {
+        Some(format!("http://127.0.0.1:{}", outcome.local_port))
+    } else if let Some(router_port) = outcome.ide_router_port {
+        Some(format!("http://127.0.0.1:{router_port}"))
+    } else {
+        ProxyTarget::from_hop_setting(&settings.default_local_hop).reqwest_proxy_url()
+    };
+
+    if let Some(ref url) = proxy_url_opt {
+        println!(
+            "[agy-route] 已切换至 {} ({}) | 代理 {url}",
+            outcome.email, outcome.proxy_name
+        );
+    } else {
+        println!(
+            "[agy-route] 已切换至 {} ({}) | 直连系统网络（账号代理出口已关闭）",
+            outcome.email, outcome.proxy_name
+        );
+    }
     if let Some(w) = outcome.warning {
         eprintln!("[agy-route] 警告: {w}");
     }
     notify_gui_reload(&store);
 
     if no_launch {
-        if hosted_locally {
-            println!("[agy-route] 提示：后台托盘未运行，若需持续保持 127.0.0.1:{} 在线请启动 agy-route 桌面端。", outcome.local_port);
+        if hosted_locally && outcome.local_port > 0 {
+            println!(
+                "[agy-route] 提示：后台托盘未运行，若需持续保持 127.0.0.1:{} 在线请启动 agy-route 桌面端。",
+                outcome.local_port
+            );
         }
         return Ok(0);
     }
@@ -2034,16 +2185,24 @@ async fn cmd_use(rest: &[String]) -> Result<i32> {
                 agy_args.push("--continue".to_string());
             }
             agy_args.extend(extra_agy_args);
-            let code = exec_agy_inline(outcome.local_port, &agy_args, &settings)?;
+            let code = exec_agy_inline_with_proxy(proxy_url_opt.as_deref(), &agy_args, &settings)?;
             if hosted_locally {
                 bridge.stop_all().await;
             }
             Ok(code)
         }
         SwitchTarget::Classic | SwitchTarget::Ide => {
-            let launch_port = outcome.ide_router_port.unwrap_or(settings.ide_router_port);
-            let exe = launch_desktop_with_proxy(target, launch_port, &settings)?;
-            println!("[agy-route] 已带专属代理启动 {}", exe.display());
+            let launch_port = if settings.proxy_egress_enabled {
+                Some(outcome.ide_router_port.unwrap_or(settings.ide_router_port))
+            } else {
+                outcome.ide_router_port
+            };
+            let exe = launch_desktop_with_optional_proxy_args(target, launch_port, &settings, &[])?;
+            if let Some(p) = launch_port {
+                println!("[agy-route] 已带代理 (:{p}) 启动 {}", exe.display());
+            } else {
+                println!("[agy-route] 已直连启动 {}", exe.display());
+            }
             Ok(0)
         }
     }
@@ -2053,9 +2212,95 @@ async fn cmd_proxy(rest: &[String]) -> Result<i32> {
     let sub = rest.first().map(String::as_str).unwrap_or("status");
     let store = Store::open_default()?;
     match sub {
+        "egress" => {
+            let act = rest.get(1).map(String::as_str).unwrap_or("status");
+            let json_mode = has_flag(rest, "--json");
+            let mut settings = store.load_settings()?;
+            match act {
+                "on" | "enable" | "true" => {
+                    settings.proxy_egress_enabled = true;
+                    store.save_settings(&settings)?;
+                    notify_gui_reload(&store);
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "proxy_egress_enabled": true,
+                                "default_local_hop": settings.default_local_hop,
+                            }))?
+                        );
+                    } else {
+                        println!("[agy-route] 已开启账号代理出口（已通知后台同步节点桥接与独立路由）");
+                    }
+                    Ok(0)
+                }
+                "off" | "disable" | "false" => {
+                    settings.proxy_egress_enabled = false;
+                    store.save_settings(&settings)?;
+                    notify_gui_reload(&store);
+                    let target = ProxyTarget::from_hop_setting(&settings.default_local_hop)
+                        .display_label();
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "proxy_egress_enabled": false,
+                                "default_local_hop": settings.default_local_hop,
+                                "effective_target": target,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "[agy-route] 已关闭账号代理出口并清理节点桥接，当前统一走 {target}（保留现存出站分流设置）"
+                        );
+                    }
+                    Ok(0)
+                }
+                "status" => {
+                    let target = ProxyTarget::from_hop_setting(&settings.default_local_hop)
+                        .display_label();
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "proxy_egress_enabled": settings.proxy_egress_enabled,
+                                "default_local_hop": settings.default_local_hop,
+                                "effective_target": if settings.proxy_egress_enabled {
+                                    "account_proxy".to_string()
+                                } else {
+                                    target
+                                },
+                            }))?
+                        );
+                    } else {
+                        let theme = Theme::stdout();
+                        theme.print_header("账号代理出口状态", None);
+                        theme.print_kv(
+                            "代理出口",
+                            14,
+                            &if settings.proxy_egress_enabled {
+                                theme.ok_badge("已开启（独立节点桥接）")
+                            } else {
+                                theme.warn_badge("已关闭（已清理节点代理）")
+                            },
+                        );
+                        theme.print_kv(
+                            "前置代理/回退",
+                            14,
+                            &theme.cyan(&target),
+                        );
+                    }
+                    Ok(0)
+                }
+                other => bail!(
+                    "用法: agy-route-cli proxy egress <on|off|status> [--json]（未知动作: {other}）"
+                ),
+            }
+        }
         "status" => {
             let json_mode = has_flag(rest, "--json");
             let up_only = has_flag(rest, "--up");
+            let settings = store.load_settings()?;
             let proxies = store.list_proxies()?;
             let theme = Theme::stdout();
             let mut up_cnt = 0usize;
@@ -2148,6 +2393,8 @@ async fn cmd_proxy(rest: &[String]) -> Result<i32> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
+                        "proxy_egress_enabled": settings.proxy_egress_enabled,
+                        "default_local_hop": settings.default_local_hop,
                         "summary": {
                             "total": proxies.len(),
                             "up": up_cnt,
@@ -2160,7 +2407,15 @@ async fn cmd_proxy(rest: &[String]) -> Result<i32> {
                 return Ok(0);
             }
 
-            theme.print_header("出口代理池状态", None);
+            let subtitle = if !settings.proxy_egress_enabled {
+                Some(format!(
+                    "账号代理出口已关闭 · 当前走 {}",
+                    ProxyTarget::from_hop_setting(&settings.default_local_hop).display_label()
+                ))
+            } else {
+                None
+            };
+            theme.print_header("出口代理池状态", subtitle.as_deref());
             if tbl.is_empty() {
                 println!("  {}", theme.dim("没有匹配的代理节点"));
             } else {
@@ -2248,7 +2503,7 @@ async fn cmd_proxy(rest: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
-        other => bail!("未知 proxy 子命令: {other}"),
+        other => bail!("未知 proxy 子命令: {other}（支持 egress / status / probe / import / sync-registry）"),
     }
 }
 
@@ -2356,7 +2611,8 @@ async fn cmd_oauth_exchange(rest: &[String]) -> Result<i32> {
         .ok_or_else(|| anyhow::anyhow!("用法: agy-route oauth-exchange <出口名|端口> <回调URL或code>"))?;
 
     let store = Store::open_default()?;
-    let ctrl_port = store.load_settings().map(|s| s.control_port).unwrap_or(18920);
+    let settings = store.load_settings()?;
+    let ctrl_port = settings.control_port;
     let default_redirect = format!("http://127.0.0.1:{ctrl_port}/oauth-callback");
 
     let (code, redirect_uri) = if raw_code_or_url.starts_with("http://") || raw_code_or_url.starts_with("https://") {
@@ -2378,39 +2634,55 @@ async fn cmd_oauth_exchange(rest: &[String]) -> Result<i32> {
         (raw_code_or_url.trim().to_string(), default_redirect)
     };
 
-    let proxies = store.list_proxies()?;
-    let proxy = proxies
-        .into_iter()
-        .find(|p| {
-            p.name.eq_ignore_ascii_case(proxy_q)
-                || p.effective_port().to_string() == *proxy_q
-                || p.local_port.to_string() == *proxy_q
-                || p.id == *proxy_q
-        })
-        .ok_or_else(|| anyhow::anyhow!("未找到出口节点: {proxy_q}"))?;
-
     let bridge = BridgeManager::new();
-    let eff_port = proxy.effective_port();
-    let temp_hosted = if !is_port_listening(eff_port) {
-        bridge.ensure_node_running(&proxy).await?;
-        true
+    let skip_proxy = !settings.proxy_egress_enabled
+        && (proxy_q.eq_ignore_ascii_case("none")
+            || proxy_q.eq_ignore_ascii_case("auto")
+            || proxy_q == "-");
+    let (target, proxy_opt, temp_hosted, route_label) = if skip_proxy {
+        let t = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+        let lbl = t.display_label();
+        (t, None, false, lbl)
     } else {
-        false
+        let proxies = store.list_proxies()?;
+        let proxy = proxies
+            .into_iter()
+            .find(|p| {
+                p.name.eq_ignore_ascii_case(proxy_q)
+                    || p.effective_port().to_string() == *proxy_q
+                    || p.local_port.to_string() == *proxy_q
+                    || p.id == *proxy_q
+            })
+            .ok_or_else(|| anyhow::anyhow!("未找到出口节点: {proxy_q}"))?;
+        let eff_port = proxy.effective_port();
+        let hosted = if !is_port_listening(eff_port) {
+            bridge.ensure_node_running(&proxy).await?;
+            true
+        } else {
+            false
+        };
+        let lbl = format!("{} (127.0.0.1:{eff_port})", proxy.name);
+        (ProxyTarget::LocalPort(eff_port), Some(proxy), hosted, lbl)
     };
 
-    let token = crate::core::oauth::exchange_code_via_bridge(&code, &redirect_uri, None, eff_port).await?;
-    let userinfo = crate::core::oauth::fetch_userinfo_via_bridge(&token.access_token, eff_port).await?;
+    let token = crate::core::oauth::exchange_code_via_target(&code, &redirect_uri, None, &target).await?;
+    let userinfo = crate::core::oauth::fetch_userinfo_via_target(&token.access_token, &target).await?;
     let now = chrono::Utc::now().timestamp();
+    let bound_pid = proxy_opt.as_ref().map(|p| p.id.clone());
 
     let acc_id = if let Some(mut existing) = store.find_account_by_email(&userinfo.email)? {
         existing.token = token;
         existing.name = userinfo.display_name().or(existing.name);
-        existing.bound_proxy_id = Some(proxy.id.clone());
+        if bound_pid.is_some() {
+            existing.bound_proxy_id = bound_pid.clone();
+        }
         existing.disabled = false;
         existing.disabled_reason = None;
         let id = existing.id.clone();
         store.upsert_account(&existing)?;
-        store.bind_account_proxy(&id, Some(&proxy.id))?;
+        if let Some(ref pid) = bound_pid {
+            store.bind_account_proxy(&id, Some(pid))?;
+        }
         id
     } else {
         let id = uuid::Uuid::new_v4().to_string();
@@ -2419,7 +2691,7 @@ async fn cmd_oauth_exchange(rest: &[String]) -> Result<i32> {
             email: userinfo.email.clone(),
             name: userinfo.display_name(),
             token,
-            bound_proxy_id: Some(proxy.id.clone()),
+            bound_proxy_id: bound_pid.clone(),
             browser_profile_dir: None,
             device_profile: crate::core::models::DeviceProfile::generate(),
             quota: None,
@@ -2431,7 +2703,9 @@ async fn cmd_oauth_exchange(rest: &[String]) -> Result<i32> {
             cli_alias: String::new(),
         };
         store.upsert_account(&rec)?;
-        store.bind_account_proxy(&id, Some(&proxy.id))?;
+        if let Some(ref pid) = bound_pid {
+            store.bind_account_proxy(&id, Some(pid))?;
+        }
         id
     };
 
@@ -2443,41 +2717,59 @@ async fn cmd_oauth_exchange(rest: &[String]) -> Result<i32> {
     }
     notify_gui_reload(&store);
     println!(
-        "[oauth-ok] {} -> {} (127.0.0.1:{eff_port}) | {quota_msg}",
-        userinfo.email, proxy.name
+        "[oauth-ok] {} -> {route_label} | {quota_msg}",
+        userinfo.email
     );
     Ok(0)
 }
 
 async fn cmd_add_rt(args: &[String]) -> Result<i32> {
-    let proxy_query = args
-        .first()
-        .ok_or_else(|| anyhow!("用法: agy-route add-rt <代理名|端口> <refresh_token>"))?;
-    let raw_rt = args
-        .get(1)
-        .ok_or_else(|| anyhow!("用法: agy-route add-rt <代理名|端口> <refresh_token>"))?;
-
     let store = Store::open_default()?;
-    let proxies = store.list_proxies()?;
-    let q_lower = proxy_query.trim().to_ascii_lowercase();
-    let q_port = proxy_query.trim().trim_start_matches(':').parse::<u16>().ok();
-    let proxy = proxies
-        .into_iter()
-        .find(|p| {
-            p.id == proxy_query.trim()
-                || p.name.to_ascii_lowercase() == q_lower
-                || q_port == Some(p.local_port)
-                || q_port == Some(p.effective_port())
-        })
-        .ok_or_else(|| anyhow!("未找到匹配的出口代理: {proxy_query}"))?;
+    let settings = store.load_settings()?;
 
-    let eff_port = proxy.effective_port();
-    let already_up = crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
-        .await
-        .is_some();
+    let (proxy_query, raw_rt) = if args.len() == 1 && !settings.proxy_egress_enabled {
+        ("auto", args[0].as_str())
+    } else {
+        let pq = args
+            .first()
+            .ok_or_else(|| anyhow!("用法: agy-route add-rt <代理名|端口|auto> <refresh_token>"))?;
+        let rt = args
+            .get(1)
+            .ok_or_else(|| anyhow!("用法: agy-route add-rt <代理名|端口|auto> <refresh_token>"))?;
+        (pq.as_str(), rt.as_str())
+    };
+
+    let skip_proxy = !settings.proxy_egress_enabled
+        && (proxy_query.eq_ignore_ascii_case("auto")
+            || proxy_query.eq_ignore_ascii_case("none")
+            || proxy_query == "-");
+
+    let (proxy_id, already_up) = if skip_proxy {
+        (String::new(), true)
+    } else {
+        let proxies = store.list_proxies()?;
+        let q_lower = proxy_query.trim().to_ascii_lowercase();
+        let q_port = proxy_query.trim().trim_start_matches(':').parse::<u16>().ok();
+        let proxy = proxies
+            .into_iter()
+            .find(|p| {
+                p.id == proxy_query.trim()
+                    || p.name.to_ascii_lowercase() == q_lower
+                    || q_port == Some(p.local_port)
+                    || q_port == Some(p.effective_port())
+            })
+            .ok_or_else(|| anyhow!("未找到匹配的出口代理: {proxy_query}"))?;
+
+        let eff_port = proxy.effective_port();
+        let up = crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
+            .await
+            .is_some();
+        (proxy.id, up)
+    };
+
     let bridge = BridgeManager::new();
     let summary = crate::daemon::import_refresh_token_via_proxy_inner(
-        &store, &bridge, &proxy.id, raw_rt, None,
+        &store, &bridge, &proxy_id, raw_rt, None,
     )
     .await?;
     if !already_up {
@@ -2508,6 +2800,87 @@ fn cmd_import(rest: &[String]) -> Result<i32> {
     let (added, updated) = commit_imported_accounts(&store, report.accounts.clone())?;
     notify_gui_reload(&store);
     println!("{}", format_import_summary(added, updated, &report));
+    Ok(0)
+}
+
+fn cmd_export(rest: &[String]) -> Result<i32> {
+    let mut format = ExportFormat::Json;
+    let mut scope = ExportScope::All;
+    let mut account_queries: Vec<String> = Vec::new();
+    let mut output_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--format" | "-f" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--format 需要参数: json 或 text"))?;
+                format = ExportFormat::from_str_loose(v)?;
+                i += 2;
+            }
+            "--account" | "-a" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--account 需要参数: 序号、邮箱或短别名"))?;
+                account_queries.push(v.clone());
+                i += 2;
+            }
+            "--ok" | "--healthy" => {
+                scope = ExportScope::HealthyOnly;
+                i += 1;
+            }
+            "-o" | "--output" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("-o / --output 需要指定输出文件路径"))?;
+                output_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                account_queries.push(other.to_string());
+                i += 1;
+            }
+            other => bail!(
+                "未知导出参数: {other}（用法: agy-route-cli export [--format json|text] [--account <序号|邮箱|别名>] [--ok] [-o <路径>]）"
+            ),
+        }
+    }
+
+    let store = Store::open_default()?;
+    let candidates = if account_queries.is_empty() {
+        store.list_accounts()?
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        let mut list = Vec::new();
+        for q in &account_queries {
+            let acc = resolve_account_query(&store, q)?;
+            if seen.insert(acc.id.clone()) {
+                list.push(acc);
+            }
+        }
+        list
+    };
+
+    let selected = filter_accounts_for_export(&candidates, scope);
+    if selected.is_empty() {
+        bail!("没有符合条件的有效账号凭证可导出");
+    }
+    let content = serialize_accounts_export(&selected, format)?;
+    if let Some(path) = output_path {
+        write_accounts_export_file(&path, &content)?;
+        println!(
+            "[agy-route] 已导出 {} 个账号凭证（{}）至 {}",
+            selected.len(),
+            format.as_str().to_uppercase(),
+            path.display()
+        );
+    } else {
+        print!("{content}");
+        if !content.ends_with('\n') {
+            println!();
+        }
+    }
     Ok(0)
 }
 
@@ -2716,24 +3089,45 @@ async fn cmd_browser(args: &[String]) -> Result<i32> {
                 anyhow!("用法: agy-route browser {sub} <序号|邮箱> [url]")
             })?;
             let acc = resolve_account_query(&store, query)?;
-            let proxy = resolve_bound_proxy(&store, &acc)?;
-            let eff_port = proxy.effective_port();
-            let port_alive = crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
-                .await
-                .is_some();
-            if !port_alive {
-                eprintln!(
-                    "[提示] 本地代理端口 127.0.0.1:{eff_port} ({}) 当前未监听，请保持 agy-route 桌面端在后台运行以守护代理出口。",
-                    proxy.name
-                );
-            }
             let target_url = if sub == "appeal" {
                 Some(APPEAL_URL)
             } else {
                 args.get(2).map(|s| s.as_str())
             };
-            let outcome = crate::core::browser::launch_account_browser(
-                &store, &settings, &acc, &proxy, eff_port, target_url,
+            let (proxy_opt, browser_target, route_desc) = if settings.proxy_egress_enabled {
+                let proxy = resolve_bound_proxy(&store, &acc)?;
+                let eff_port = proxy.effective_port();
+                let port_alive = crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
+                    .await
+                    .is_some();
+                if !port_alive {
+                    eprintln!(
+                        "[提示] 本地代理端口 127.0.0.1:{eff_port} ({}) 当前未监听，请保持 agy-route 桌面端在后台运行以守护代理出口。",
+                        proxy.name
+                    );
+                }
+                let desc = format!("127.0.0.1:{eff_port} ({})", proxy.name);
+                (Some(proxy), ProxyTarget::LocalPort(eff_port), desc)
+            } else {
+                let hop_target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                let desc = hop_target.display_label();
+                let target = if !settings.default_local_hop.trim().is_empty()
+                    && is_port_listening(settings.ide_router_port)
+                {
+                    ProxyTarget::LocalPort(settings.ide_router_port)
+                } else {
+                    hop_target
+                };
+                (None, target, desc)
+            };
+            let outcome = launch_account_browser_for_target(
+                &store,
+                &settings,
+                &acc,
+                proxy_opt.as_ref(),
+                &browser_target,
+                target_url,
+                None,
             )?;
             notify_gui_reload(&store);
             let mode_str = if outcome.reused_running {
@@ -2744,10 +3138,8 @@ async fn cmd_browser(args: &[String]) -> Result<i32> {
                 "冷启动"
             };
             println!(
-                "[{mode_str}] {} -> 127.0.0.1:{} ({}) | Profile: {}",
+                "[{mode_str}] {} -> {route_desc} | Profile: {}",
                 acc.email,
-                outcome.local_port,
-                proxy.name,
                 outcome.profile_dir.display()
             );
             Ok(0)
@@ -2757,18 +3149,26 @@ async fn cmd_browser(args: &[String]) -> Result<i32> {
                 .get(1)
                 .ok_or_else(|| anyhow!("用法: agy-route browser verify <序号|邮箱>"))?;
             let acc = resolve_account_query(&store, query)?;
-            let proxy = resolve_bound_proxy(&store, &acc)?;
-            let eff_port = proxy.effective_port();
-            let port_already_up = crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
-                .await
-                .is_some();
+            let temp_port_info = if settings.proxy_egress_enabled {
+                let proxy = resolve_bound_proxy(&store, &acc)?;
+                let eff_port = proxy.effective_port();
+                let port_already_up =
+                    crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
+                        .await
+                        .is_some();
+                Some((eff_port, port_already_up))
+            } else {
+                None
+            };
             let bridge = BridgeManager::new();
             let msg = crate::daemon::verify_account_in_browser_inner(&store, &bridge, &acc.id).await?;
-            if !port_already_up {
-                bridge.stop_all().await;
-                eprintln!(
-                    "[提示] 已完成验证链接拉取并启动浏览器，但 127.0.0.1:{eff_port} 非后台常驻端口，请打开 agy-route 桌面端守护代理后再在浏览器操作。"
-                );
+            if let Some((eff_port, port_already_up)) = temp_port_info {
+                if !port_already_up {
+                    bridge.stop_all().await;
+                    eprintln!(
+                        "[提示] 已完成验证链接拉取并启动浏览器，但 127.0.0.1:{eff_port} 非后台常驻端口，请打开 agy-route 桌面端守护代理后再在浏览器操作。"
+                    );
+                }
             }
             notify_gui_reload(&store);
             println!("{msg}");
@@ -3185,44 +3585,57 @@ async fn cmd_gemini_bridge(args: &[String]) -> Result<i32> {
                 anyhow!("未找到 Gemini Bridge Firefox 扩展（请先运行 `agy-route-cli bridge install`）")
             })?;
             let acc = resolve_account_query(&store, query)?;
-            let proxy = resolve_bound_proxy(&store, &acc)?;
-            let eff_port = proxy.effective_port();
-            let port_alive = crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
-                .await
-                .is_some();
-            if !port_alive {
-                bail!(
-                    "账号 {} 绑定的代理端口 127.0.0.1:{eff_port} ({}) 当前未监听（Fail-Closed）。请先启动 agy-route 守护代理出口后再打开",
-                    acc.email,
-                    proxy.name
-                );
-            }
-            crate::bridge::probe::preflight_google_api_via_port(
-                eff_port,
+            let (proxy_opt, preflight_target, browser_target, route_desc) =
+                if settings.proxy_egress_enabled {
+                    let proxy = resolve_bound_proxy(&store, &acc)?;
+                    let eff_port = proxy.effective_port();
+                    let port_alive =
+                        crate::bridge::check_local_port_open("127.0.0.1", eff_port, 150)
+                            .await
+                            .is_some();
+                    if !port_alive {
+                        bail!(
+                            "账号 {} 绑定的代理端口 127.0.0.1:{eff_port} ({}) 当前未监听（Fail-Closed）。请先启动 agy-route 守护代理出口后再打开",
+                            acc.email,
+                            proxy.name
+                        );
+                    }
+                    let desc = format!("127.0.0.1:{eff_port} ({})", proxy.name);
+                    let t = ProxyTarget::LocalPort(eff_port);
+                    (Some(proxy), t.clone(), t, desc)
+                } else {
+                    let hop_target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                    let desc = hop_target.display_label();
+                    let b_target = if !settings.default_local_hop.trim().is_empty()
+                        && is_port_listening(settings.ide_router_port)
+                    {
+                        ProxyTarget::LocalPort(settings.ide_router_port)
+                    } else {
+                        hop_target.clone()
+                    };
+                    (None, hop_target, b_target, desc)
+                };
+            crate::bridge::probe::preflight_google_api_for_target(
+                &preflight_target,
                 crate::bridge::probe::DEFAULT_PREFLIGHT_TIMEOUT_SECS,
             )
             .await
             .map_err(|e| {
-                anyhow!(
-                    "已拦截打开隔离窗口：出口「{}」(127.0.0.1:{eff_port}) Google TLS 预检失败（{e}）",
-                    proxy.name
-                )
+                anyhow!("已拦截打开隔离窗口：出口「{route_desc}」Google TLS 预检失败（{e}）")
             })?;
-            let outcome = launch_account_browser_with_addons(
+            let outcome = launch_account_browser_for_target(
                 &store,
                 &settings,
                 &acc,
-                &proxy,
-                eff_port,
+                proxy_opt.as_ref(),
+                &browser_target,
                 Some(GEMINI_WEB_APP_URL),
-                std::slice::from_ref(&addon_dir),
+                Some(std::slice::from_ref(&addon_dir)),
             )?;
             notify_gui_reload(&store);
             println!(
-                "[Gemini Bridge 隔离窗口就绪] {} -> 127.0.0.1:{} ({}) | 扩展已挂载 | Profile: {}",
+                "[Gemini Bridge 隔离窗口就绪] {} -> {route_desc} | 扩展已挂载 | Profile: {}",
                 acc.email,
-                outcome.local_port,
-                proxy.name,
                 outcome.profile_dir.display()
             );
             Ok(0)

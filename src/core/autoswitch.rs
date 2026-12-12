@@ -272,6 +272,42 @@ pub fn rank_auto_switch_candidates_with_order(
     fallback_to_pool: bool,
     now_unix: i64,
 ) -> Vec<AutoSwitchCandidate> {
+    rank_auto_switch_candidates_with_egress(
+        accounts,
+        proxies,
+        active_account_id,
+        active_email,
+        depleted_group_key,
+        active_model,
+        quota_group_mode,
+        min_pct,
+        trigger_pct,
+        preferred_order,
+        fallback_to_pool,
+        true,
+        "",
+        now_unix,
+    )
+}
+
+/// 支持「账号代理出口总开关」的接力候选排序：当 `proxy_egress_enabled == false` 时不要求账号绑定代理节点。
+#[allow(clippy::too_many_arguments)]
+pub fn rank_auto_switch_candidates_with_egress(
+    accounts: &[AccountRecord],
+    proxies: &[ProxyNode],
+    active_account_id: Option<&str>,
+    active_email: Option<&str>,
+    depleted_group_key: &str,
+    active_model: &str,
+    quota_group_mode: &str,
+    min_pct: i32,
+    trigger_pct: i32,
+    preferred_order: &[String],
+    fallback_to_pool: bool,
+    proxy_egress_enabled: bool,
+    default_local_hop: &str,
+    now_unix: i64,
+) -> Vec<AutoSwitchCandidate> {
     let mode = match quota_group_mode.trim().to_ascii_lowercase().as_str() {
         "active" => "active",
         "gemini" => "gemini",
@@ -358,16 +394,32 @@ pub fn rank_auto_switch_candidates_with_order(
             continue;
         }
 
-        // 必须绑定启用且未送中的出口
-        let Some(ref pid) = acc.bound_proxy_id else {
-            continue;
+        // 开启账号代理出口时必须绑定启用且未送中的出口；关闭时统一走前置代理/直连
+        let (proxy_id, proxy_name, proxy_port, egress_ip) = if proxy_egress_enabled {
+            let Some(ref pid) = acc.bound_proxy_id else {
+                continue;
+            };
+            let Some(proxy) = proxies.iter().find(|p| p.id == *pid) else {
+                continue;
+            };
+            if !proxy.enabled || proxy.hk_redirected == Some(true) {
+                continue;
+            }
+            (
+                proxy.id.clone(),
+                proxy.name.clone(),
+                proxy.effective_port(),
+                proxy.last_egress_ip.clone(),
+            )
+        } else {
+            let hop = default_local_hop.trim();
+            let label = if hop.is_empty() {
+                "本机直连".to_string()
+            } else {
+                format!("前置代理 {hop}")
+            };
+            (String::new(), label, 0, None)
         };
-        let Some(proxy) = proxies.iter().find(|p| p.id == *pid) else {
-            continue;
-        };
-        if !proxy.enabled || proxy.hk_redirected == Some(true) {
-            continue;
-        }
 
         // 跳过明确异常号（含 403 / 需验证 / 2.37 IDE 不可用 / 地区受限 / TOS 封禁）
         if let Some(ref q) = acc.quota {
@@ -463,7 +515,7 @@ pub fn rank_auto_switch_candidates_with_order(
                 "编排 #{pos} · 5H {:.0}% / 周 {:.0}% · {}",
                 score_5h * 100.0,
                 score_weekly * 100.0,
-                proxy.name
+                proxy_name
             )
         } else if active_weekly_ready {
             format!(
@@ -478,7 +530,7 @@ pub fn rank_auto_switch_candidates_with_order(
                 if has_queue { "池内回退 · " } else { "" },
                 score_5h * 100.0,
                 score_weekly * 100.0,
-                proxy.name
+                proxy_name
             )
         };
 
@@ -488,10 +540,10 @@ pub fn rank_auto_switch_candidates_with_order(
                 email: acc.email.clone(),
                 cli_alias: acc.cli_alias.clone(),
                 tier: acc.tier_label().to_string(),
-                proxy_id: proxy.id.clone(),
-                proxy_name: proxy.name.clone(),
-                proxy_port: proxy.effective_port(),
-                egress_ip: proxy.last_egress_ip.clone(),
+                proxy_id,
+                proxy_name,
+                proxy_port,
+                egress_ip,
                 score_5h,
                 score_weekly,
                 active_weekly_ready,

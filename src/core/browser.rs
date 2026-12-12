@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::bridge::probe::ProxyTarget;
 use crate::core::models::{AccountRecord, AppSettings, CamoufoxStatus, ProxyNode};
 use crate::core::storage::Store;
 
@@ -534,38 +535,111 @@ pub fn ensure_fingerprint_file(
 
 /// 写入 Camoufox `user.js`：强制走账号绑定端口的 SOCKS5 + 远程 DNS，并显式放行 localhost 以保障 OAuth 回调。
 pub fn write_camoufox_user_js(profile_dir: &Path, socks_port: u16) -> Result<()> {
+    write_camoufox_user_js_for_target(profile_dir, &ProxyTarget::LocalPort(socks_port))
+}
+
+/// 写入 Camoufox `user.js`（支持本地桥接端口 / 前置代理 / 直连跟随系统代理）。
+pub fn write_camoufox_user_js_for_target(
+    profile_dir: &Path,
+    target: &ProxyTarget,
+) -> Result<()> {
     std::fs::create_dir_all(profile_dir)
         .with_context(|| format!("创建 Profile 目录失败: {}", profile_dir.display()))?;
 
-    let lines = [
-        "// agy-route managed Camoufox preferences",
-        "user_pref(\"remote.active-protocols\", 1);",
-        "user_pref(\"devtools.chrome.enabled\", true);",
-        "user_pref(\"devtools.debugger.remote-enabled\", true);",
-        "user_pref(\"browser.shell.checkDefaultBrowser\", false);",
-        "user_pref(\"network.dns.disableIPv6\", false);",
-        "user_pref(\"keyword.enabled\", true);",
-        "user_pref(\"browser.startup.page\", 1);",
-        "user_pref(\"browser.startup.homepage\", \"about:home\");",
-        "user_pref(\"browser.newtabpage.enabled\", true);",
-        "user_pref(\"browser.toolbars.bookmarks.visibility\", \"always\");",
-        "user_pref(\"browser.sessionhistory.max_entries\", 50);",
-        "user_pref(\"browser.sessionstore.max_tabs_undo\", 10);",
-        "user_pref(\"network.proxy.type\", 1);",
-        "user_pref(\"network.proxy.http\", \"\");",
-        "user_pref(\"network.proxy.http_port\", 0);",
-        "user_pref(\"network.proxy.ssl\", \"\");",
-        "user_pref(\"network.proxy.ssl_port\", 0);",
-        "user_pref(\"network.proxy.socks\", \"127.0.0.1\");",
-        &format!("user_pref(\"network.proxy.socks_port\", {socks_port});"),
-        "user_pref(\"network.proxy.socks_version\", 5);",
-        "user_pref(\"network.proxy.socks_remote_dns\", true);",
-        "user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, ::1\");",
-        "user_pref(\"network.proxy.allow_hijacking_localhost\", false);",
-        "user_pref(\"media.peerconnection.enabled\", false);",
-        "user_pref(\"network.trr.mode\", 5);",
-        "user_pref(\"network.http.http3.enabled\", false);",
+    let mut proxy_lines: Vec<String> = Vec::new();
+    match target {
+        ProxyTarget::LocalPort(socks_port) => {
+            proxy_lines.push("user_pref(\"network.proxy.type\", 1);".into());
+            proxy_lines.push("user_pref(\"network.proxy.http\", \"\");".into());
+            proxy_lines.push("user_pref(\"network.proxy.http_port\", 0);".into());
+            proxy_lines.push("user_pref(\"network.proxy.ssl\", \"\");".into());
+            proxy_lines.push("user_pref(\"network.proxy.ssl_port\", 0);".into());
+            proxy_lines.push("user_pref(\"network.proxy.socks\", \"127.0.0.1\");".into());
+            proxy_lines.push(format!("user_pref(\"network.proxy.socks_port\", {socks_port});"));
+            proxy_lines.push("user_pref(\"network.proxy.socks_version\", 5);".into());
+            proxy_lines.push("user_pref(\"network.proxy.socks_remote_dns\", true);".into());
+        }
+        ProxyTarget::LocalHop(raw_hop) => {
+            let trimmed = raw_hop.trim();
+            let (is_http, host, port) = if trimmed.contains("://") {
+                match url::Url::parse(trimmed) {
+                    Ok(u) => {
+                        let scheme = u.scheme().to_ascii_lowercase();
+                        let h = u
+                            .host_str()
+                            .unwrap_or("127.0.0.1")
+                            .trim_matches(['[', ']'])
+                            .to_string();
+                        let p = u.port().unwrap_or(7890);
+                        (scheme == "http" || scheme == "https", h, p)
+                    }
+                    Err(_) => (false, "127.0.0.1".to_string(), 7890),
+                }
+            } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+                (
+                    false,
+                    h.trim().trim_matches(['[', ']']).to_string(),
+                    p.trim().parse::<u16>().unwrap_or(7890),
+                )
+            } else {
+                (false, "127.0.0.1".to_string(), 7890)
+            };
+            proxy_lines.push("user_pref(\"network.proxy.type\", 1);".into());
+            if is_http {
+                proxy_lines.push(format!("user_pref(\"network.proxy.http\", \"{host}\");"));
+                proxy_lines.push(format!("user_pref(\"network.proxy.http_port\", {port});"));
+                proxy_lines.push(format!("user_pref(\"network.proxy.ssl\", \"{host}\");"));
+                proxy_lines.push(format!("user_pref(\"network.proxy.ssl_port\", {port});"));
+                proxy_lines.push("user_pref(\"network.proxy.socks\", \"\");".into());
+                proxy_lines.push("user_pref(\"network.proxy.socks_port\", 0);".into());
+                proxy_lines.push("user_pref(\"network.proxy.socks_remote_dns\", false);".into());
+            } else {
+                proxy_lines.push("user_pref(\"network.proxy.http\", \"\");".into());
+                proxy_lines.push("user_pref(\"network.proxy.http_port\", 0);".into());
+                proxy_lines.push("user_pref(\"network.proxy.ssl\", \"\");".into());
+                proxy_lines.push("user_pref(\"network.proxy.ssl_port\", 0);".into());
+                proxy_lines.push(format!("user_pref(\"network.proxy.socks\", \"{host}\");"));
+                proxy_lines.push(format!("user_pref(\"network.proxy.socks_port\", {port});"));
+                proxy_lines.push("user_pref(\"network.proxy.socks_version\", 5);".into());
+                proxy_lines.push("user_pref(\"network.proxy.socks_remote_dns\", true);".into());
+            }
+        }
+        ProxyTarget::Direct => {
+            // 代理出口已关闭且未配置前置跳板：使用系统代理设置（兼容 Clash 系统代理 / TUN），清空旧 socks 配置
+            proxy_lines.push("user_pref(\"network.proxy.type\", 5);".into());
+            proxy_lines.push("user_pref(\"network.proxy.http\", \"\");".into());
+            proxy_lines.push("user_pref(\"network.proxy.http_port\", 0);".into());
+            proxy_lines.push("user_pref(\"network.proxy.ssl\", \"\");".into());
+            proxy_lines.push("user_pref(\"network.proxy.ssl_port\", 0);".into());
+            proxy_lines.push("user_pref(\"network.proxy.socks\", \"\");".into());
+            proxy_lines.push("user_pref(\"network.proxy.socks_port\", 0);".into());
+            proxy_lines.push("user_pref(\"network.proxy.socks_remote_dns\", false);".into());
+        }
+    }
+
+    let mut lines: Vec<String> = vec![
+        "// agy-route managed Camoufox preferences".into(),
+        "user_pref(\"remote.active-protocols\", 1);".into(),
+        "user_pref(\"devtools.chrome.enabled\", true);".into(),
+        "user_pref(\"devtools.debugger.remote-enabled\", true);".into(),
+        "user_pref(\"browser.shell.checkDefaultBrowser\", false);".into(),
+        "user_pref(\"network.dns.disableIPv6\", false);".into(),
+        "user_pref(\"keyword.enabled\", true);".into(),
+        "user_pref(\"browser.startup.page\", 1);".into(),
+        "user_pref(\"browser.startup.homepage\", \"about:home\");".into(),
+        "user_pref(\"browser.newtabpage.enabled\", true);".into(),
+        "user_pref(\"browser.toolbars.bookmarks.visibility\", \"always\");".into(),
+        "user_pref(\"browser.sessionhistory.max_entries\", 50);".into(),
+        "user_pref(\"browser.sessionstore.max_tabs_undo\", 10);".into(),
     ];
+    lines.extend(proxy_lines);
+    lines.extend([
+        "user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, ::1\");".into(),
+        "user_pref(\"network.proxy.allow_hijacking_localhost\", false);".into(),
+        "user_pref(\"media.peerconnection.enabled\", false);".into(),
+        "user_pref(\"network.trr.mode\", 5);".into(),
+        "user_pref(\"network.http.http3.enabled\", false);".into(),
+    ]);
 
     let mut content = lines.join("\n");
     content.push('\n');
@@ -712,12 +786,12 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-/// 为指定账号准备（或新建）隔离浏览器 Profile 目录。返回 `(profile_dir, created_new)`。
-pub fn ensure_account_profile(
+/// 为指定账号准备（或新建）隔离浏览器 Profile 目录（支持无绑定代理节点场景）。返回 `(profile_dir, created_new)`。
+pub fn ensure_account_profile_for_country(
     store: &Store,
     settings: &AppSettings,
     account: &AccountRecord,
-    proxy: &ProxyNode,
+    country_code: Option<&str>,
     ff_major: u32,
 ) -> Result<(PathBuf, bool)> {
     if let Some(existing) = account
@@ -728,7 +802,7 @@ pub fn ensure_account_profile(
     {
         let p = PathBuf::from(existing);
         if p.is_dir() {
-            ensure_fingerprint_file(&p, proxy.country_code.as_deref(), ff_major)?;
+            ensure_fingerprint_file(&p, country_code, ff_major)?;
             return Ok((p, false));
         }
     }
@@ -738,9 +812,37 @@ pub fn ensure_account_profile(
     let short_id = &uuid::Uuid::new_v4().to_string()[..8];
     let dir_name = format!("{}-cfx-{short_id}", sanitize_slug(local_part));
     let profile_dir = root.join(dir_name);
-    ensure_fingerprint_file(&profile_dir, proxy.country_code.as_deref(), ff_major)?;
+    ensure_fingerprint_file(&profile_dir, country_code, ff_major)?;
     store.bind_account_browser_profile(&account.id, Some(&profile_dir.display().to_string()))?;
     Ok((profile_dir, true))
+}
+
+/// 为指定账号准备（或新建）隔离浏览器 Profile 目录。返回 `(profile_dir, created_new)`。
+pub fn ensure_account_profile(
+    store: &Store,
+    settings: &AppSettings,
+    account: &AccountRecord,
+    proxy: &ProxyNode,
+    ff_major: u32,
+) -> Result<(PathBuf, bool)> {
+    ensure_account_profile_for_country(store, settings, account, proxy.country_code.as_deref(), ff_major)
+}
+
+/// 为 OAuth 新增账号准备独立隔离浏览器 Profile 目录（支持无代理节点名称与国家码）。
+pub fn create_oauth_profile_named(
+    settings: &AppSettings,
+    data_dir: &Path,
+    label: &str,
+    country_code: Option<&str>,
+) -> Result<PathBuf> {
+    let status = detect_camoufox(settings, data_dir);
+    let ff_major = parse_firefox_major(status.version.as_deref());
+    let root = resolve_profiles_root(settings, data_dir);
+    let short_id = &uuid::Uuid::new_v4().to_string()[..8];
+    let dir_name = format!("{}-cfx-{short_id}", sanitize_slug(label));
+    let profile_dir = root.join(dir_name);
+    ensure_fingerprint_file(&profile_dir, country_code, ff_major)?;
+    Ok(profile_dir)
 }
 
 /// 为 OAuth 新增账号准备独立隔离浏览器 Profile 目录（授权成功后直接绑定到新账号，无需移动文件）。
@@ -749,14 +851,7 @@ pub fn create_oauth_profile(
     data_dir: &Path,
     proxy: &ProxyNode,
 ) -> Result<PathBuf> {
-    let status = detect_camoufox(settings, data_dir);
-    let ff_major = parse_firefox_major(status.version.as_deref());
-    let root = resolve_profiles_root(settings, data_dir);
-    let short_id = &uuid::Uuid::new_v4().to_string()[..8];
-    let dir_name = format!("{}-cfx-{short_id}", sanitize_slug(&proxy.name));
-    let profile_dir = root.join(dir_name);
-    ensure_fingerprint_file(&profile_dir, proxy.country_code.as_deref(), ff_major)?;
-    Ok(profile_dir)
+    create_oauth_profile_named(settings, data_dir, &proxy.name, proxy.country_code.as_deref())
 }
 
 /// 底层启动 Camoufox 实例（若该 Profile 已在运行则复用当前窗口开新标签页，避免锁冲突）。
@@ -795,6 +890,53 @@ pub fn launch_camoufox_profile_with_addons(
     target_url: Option<&str>,
     addon_dirs: &[PathBuf],
 ) -> Result<BrowserLaunchOutcome> {
+    launch_camoufox_profile_for_target_with_addons(
+        settings,
+        data_dir,
+        profile_dir,
+        country_code,
+        &ProxyTarget::LocalPort(socks_port),
+        target_url,
+        addon_dirs,
+    )
+}
+
+/// 底层启动 Camoufox 实例（支持任意出站目标：本地桥接 / 前置代理 / 直连跟随系统代理）。
+pub fn launch_camoufox_profile_for_target(
+    settings: &AppSettings,
+    data_dir: &Path,
+    profile_dir: &Path,
+    country_code: Option<&str>,
+    target: &ProxyTarget,
+    target_url: Option<&str>,
+) -> Result<BrowserLaunchOutcome> {
+    let mut auto_addons = Vec::new();
+    if settings.gemini_bridge_auto_inject_addon {
+        if let Some(addon_dir) = crate::core::gemini_bridge::detect_firefox_addon_dir(data_dir) {
+            auto_addons.push(addon_dir);
+        }
+    }
+    launch_camoufox_profile_for_target_with_addons(
+        settings,
+        data_dir,
+        profile_dir,
+        country_code,
+        target,
+        target_url,
+        &auto_addons,
+    )
+}
+
+/// 底层启动 Camoufox 实例（支持任意出站目标并显式指定扩展目录）。
+pub fn launch_camoufox_profile_for_target_with_addons(
+    settings: &AppSettings,
+    data_dir: &Path,
+    profile_dir: &Path,
+    country_code: Option<&str>,
+    target: &ProxyTarget,
+    target_url: Option<&str>,
+    addon_dirs: &[PathBuf],
+) -> Result<BrowserLaunchOutcome> {
     let status = detect_camoufox(settings, data_dir);
     let exe_str = status.executable.ok_or_else(|| {
         anyhow!(
@@ -820,36 +962,43 @@ pub fn launch_camoufox_profile_with_addons(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-fn read_user_js_socks_port(profile_dir: &Path) -> Option<u16> {
-    let raw = std::fs::read_to_string(profile_dir.join("user.js")).ok()?;
-    for line in raw.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("user_pref(\"network.proxy.socks_port\"") {
-            let digits: String = rest
-                .trim_start_matches(|c: char| !c.is_ascii_digit())
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(port) = digits.parse::<u16>() {
-                return Some(port);
+    fn read_user_js_socks_port(profile_dir: &Path) -> Option<u16> {
+        let raw = std::fs::read_to_string(profile_dir.join("user.js")).ok()?;
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("user_pref(\"network.proxy.socks_port\"") {
+                let digits: String = rest
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(port) = digits.parse::<u16>() {
+                    return Some(port);
+                }
             }
         }
+        None
     }
-    None
-}
+
+    let reported_port = match target {
+        ProxyTarget::LocalPort(p) => *p,
+        _ => 0,
+    };
 
     if is_profile_running(&abs_dir_clean) {
-        match read_user_js_socks_port(&abs_dir_clean) {
-            Some(existing_port) if existing_port == socks_port => {}
-            Some(existing_port) => {
-                bail!(
-                    "该隔离窗口仍在运行并绑定旧代理端口 :{existing_port}，与当前目标出口 :{socks_port} 不一致；请先关闭该 Camoufox 窗口后再重新打开以防出口串号"
-                );
-            }
-            None => {
-                bail!(
-                    "该隔离窗口仍在运行，但无法核验其当前绑定的代理端口（user.js 缺失或异常）；请先关闭该 Camoufox 窗口后再重新打开以防出口泄漏"
-                );
+        if let ProxyTarget::LocalPort(socks_port) = target {
+            match read_user_js_socks_port(&abs_dir_clean) {
+                Some(existing_port) if existing_port == *socks_port => {}
+                Some(existing_port) => {
+                    bail!(
+                        "该隔离窗口仍在运行并绑定旧代理端口 :{existing_port}，与当前目标出口 :{socks_port} 不一致；请先关闭该 Camoufox 窗口后再重新打开以防出口串号"
+                    );
+                }
+                None => {
+                    bail!(
+                        "该隔离窗口仍在运行，但无法核验其当前绑定的代理端口（user.js 缺失或异常）；请先关闭该 Camoufox 窗口后再重新打开以防出口泄漏"
+                    );
+                }
             }
         }
         let mut cmd = Command::new(&exe_path);
@@ -864,15 +1013,15 @@ fn read_user_js_socks_port(profile_dir: &Path) -> Option<u16> {
             .with_context(|| format!("向运行中的 Camoufox 窗口发送打开指令失败: {}", exe_path.display()))?;
         return Ok(BrowserLaunchOutcome {
             profile_dir: abs_dir_clean,
-            local_port: socks_port,
+            local_port: reported_port,
             reused_running: true,
             created_profile: false,
             target_url: url_clean,
         });
     }
 
-    // 冷启动：先写入当前绑定出口的 SOCKS5 代理配置并清理残留锁文件
-    write_camoufox_user_js(&abs_dir_clean, socks_port)?;
+    // 冷启动：按目标写入代理配置并清理残留锁文件
+    write_camoufox_user_js_for_target(&abs_dir_clean, target)?;
     for lock_name in ["parent.lock", "lock", ".parentlock"] {
         let _ = std::fs::remove_file(abs_dir_clean.join(lock_name));
     }
@@ -904,7 +1053,7 @@ fn read_user_js_socks_port(profile_dir: &Path) -> Option<u16> {
 
     Ok(BrowserLaunchOutcome {
         profile_dir: abs_dir_clean,
-        local_port: socks_port,
+        local_port: reported_port,
         reused_running: false,
         created_profile: false,
         target_url: url_clean,
@@ -933,6 +1082,52 @@ fn strip_macos_quarantine_if_needed(exe_path: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// 为已收录账号按通用出站目标启动 Camoufox（支持代理出口关闭后走前置代理 / 系统代理）。
+pub fn launch_account_browser_for_target(
+    store: &Store,
+    settings: &AppSettings,
+    account: &AccountRecord,
+    proxy_opt: Option<&ProxyNode>,
+    target: &ProxyTarget,
+    target_url: Option<&str>,
+    addon_dirs_override: Option<&[PathBuf]>,
+) -> Result<BrowserLaunchOutcome> {
+    if let Some(proxy) = proxy_opt {
+        if !proxy.enabled {
+            bail!("账号绑定出口 {} 已被禁用，已阻止打开浏览器（Fail-Closed）", proxy.name);
+        }
+        if proxy.hk_redirected == Some(true) {
+            bail!("账号绑定出口 {} 已标记送中，已阻止打开浏览器（Fail-Closed）", proxy.name);
+        }
+    }
+    let status = detect_camoufox(settings, store.data_dir());
+    let ff_major = parse_firefox_major(status.version.as_deref());
+    let country = proxy_opt.and_then(|p| p.country_code.as_deref());
+    let (profile_dir, created) =
+        ensure_account_profile_for_country(store, settings, account, country, ff_major)?;
+    let mut outcome = match addon_dirs_override {
+        Some(addons) => launch_camoufox_profile_for_target_with_addons(
+            settings,
+            store.data_dir(),
+            &profile_dir,
+            country,
+            target,
+            target_url,
+            addons,
+        )?,
+        None => launch_camoufox_profile_for_target(
+            settings,
+            store.data_dir(),
+            &profile_dir,
+            country,
+            target,
+            target_url,
+        )?,
+    };
+    outcome.created_profile = created;
+    Ok(outcome)
 }
 
 /// 为已收录账号执行 Fail-Closed 同出口启动 Camoufox。

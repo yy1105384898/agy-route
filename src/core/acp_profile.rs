@@ -20,9 +20,10 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::bridge::probe::ProxyTarget;
 use crate::core::keyring_win::atomic_write;
 use crate::core::models::{AccountRecord, AppSettings, OAuthToken, ProxyNode};
-use crate::core::oauth::{ensure_fresh_token_via_bridge, normalize_expiry_secs};
+use crate::core::oauth::{ensure_fresh_token_via_target, normalize_expiry_secs};
 use crate::core::storage::Store;
 
 /// 启动 `agy acp` 前必须从子进程环境中清除的宿主机变量（防止污染 OAuth 认证、代理或 Electron 崩溃日志）。
@@ -168,10 +169,20 @@ pub fn write_isolated_auth_files(
     Ok(token_path)
 }
 
-/// 构造启动 `agy.exe acp` 所需的纯净环境变量集合（按大小写去重并注入隔离变量与 HTTP 代理）。
+/// 构造启动 `agy.exe acp` 所需的纯净环境变量集合（按大小写去重并注入隔离变量与可选 HTTP 代理）。
 pub fn build_acp_spawn_env(
     gemini_home: &Path,
     local_http_port: u16,
+    ide_force_http1: bool,
+) -> BTreeMap<String, String> {
+    let url = format!("http://127.0.0.1:{local_http_port}");
+    build_acp_spawn_env_with_proxy(gemini_home, Some(&url), ide_force_http1)
+}
+
+/// 构造启动 `agy.exe acp` 所需的纯净环境变量集合（`proxy_url = None` 时不注入任何代理变量，走系统网络/直连）。
+pub fn build_acp_spawn_env_with_proxy(
+    gemini_home: &Path,
+    proxy_url: Option<&str>,
     ide_force_http1: bool,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -189,9 +200,6 @@ pub fn build_acp_spawn_env(
         env.insert(k, v);
     }
 
-    let http_proxy = format!("http://127.0.0.1:{local_http_port}");
-    let no_proxy = "localhost,127.0.0.1,::1".to_string();
-
     // 关键：agy 1.5 仅在判定处于 SSH 环境时才会跳过系统全局 Keyring 并改走独立文件令牌！
     env.insert(
         "SSH_CONNECTION".to_string(),
@@ -205,12 +213,15 @@ pub fn build_acp_spawn_env(
     env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "true".to_string());
     env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
 
-    // 必须使用 http:// 代理，避免 agy 内置 Python 报 python-socks is required 错误
-    env.insert("HTTP_PROXY".to_string(), http_proxy.clone());
-    env.insert("HTTPS_PROXY".to_string(), http_proxy.clone());
-    env.insert("ALL_PROXY".to_string(), http_proxy);
-    env.insert("NO_PROXY".to_string(), no_proxy);
-    env.insert("NODE_USE_ENV_PROXY".to_string(), "1".to_string());
+    if let Some(http_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let no_proxy = "localhost,127.0.0.1,::1".to_string();
+        // 必须使用 http:// 代理，避免 agy 内置 Python 报 python-socks is required 错误
+        env.insert("HTTP_PROXY".to_string(), http_proxy.to_string());
+        env.insert("HTTPS_PROXY".to_string(), http_proxy.to_string());
+        env.insert("ALL_PROXY".to_string(), http_proxy.to_string());
+        env.insert("NO_PROXY".to_string(), no_proxy);
+        env.insert("NODE_USE_ENV_PROXY".to_string(), "1".to_string());
+    }
 
     if ide_force_http1 {
         env.insert("GODEBUG".to_string(), "http2client=0".to_string());
@@ -324,6 +335,46 @@ fn create_dir_link(target: &Path, link: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 完整准备一个账号的独立 ACP 运行环境（通用出站目标版本，支持代理出口关闭后走前置代理 / 直连）。
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_acp_profile_for_target(
+    store: &Store,
+    account: &AccountRecord,
+    proxy_name: String,
+    proxy_port: u16,
+    http_target: &ProxyTarget,
+    spawn_proxy_url: Option<&str>,
+    settings: &AppSettings,
+    dangerously_skip_permissions: bool,
+    extra_args: &[String],
+) -> Result<PreparedAcpProfile> {
+    let (fresh_token, refreshed) =
+        ensure_fresh_token_via_target(&account.token, http_target).await?;
+    if refreshed {
+        let _ = store.update_account_token_only(&account.id, &fresh_token);
+    }
+
+    let gemini_home = acp_profile_dir(store.data_dir(), &account.id);
+    let token_file_path = write_isolated_auth_files(&gemini_home, &fresh_token, &account.email)?;
+    sync_user_gemini_customizations(&gemini_home, None);
+
+    let env_vars =
+        build_acp_spawn_env_with_proxy(&gemini_home, spawn_proxy_url, settings.ide_force_http1);
+    let args = build_acp_spawn_args(&gemini_home, dangerously_skip_permissions, extra_args);
+
+    Ok(PreparedAcpProfile {
+        account_id: account.id.clone(),
+        account_email: account.email.clone(),
+        account_alias: account.cli_alias.clone(),
+        proxy_name,
+        proxy_port,
+        gemini_home,
+        token_file_path,
+        env_vars,
+        args,
+    })
+}
+
 /// 完整准备一个账号的独立 ACP 运行环境：
 /// 1. 经账号专属 `:109XX` HTTP 代理预刷新即将过期的 OAuth 令牌并回写 DB；
 /// 2. 原子写入 3 个隔离认证文件；
@@ -338,30 +389,19 @@ pub async fn prepare_acp_profile(
     extra_args: &[String],
 ) -> Result<PreparedAcpProfile> {
     let proxy_port = proxy.effective_port();
-    let (fresh_token, refreshed) =
-        ensure_fresh_token_via_bridge(&account.token, proxy_port).await?;
-    if refreshed {
-        let _ = store.update_account_token_only(&account.id, &fresh_token);
-    }
-
-    let gemini_home = acp_profile_dir(store.data_dir(), &account.id);
-    let token_file_path = write_isolated_auth_files(&gemini_home, &fresh_token, &account.email)?;
-    sync_user_gemini_customizations(&gemini_home, None);
-
-    let env_vars = build_acp_spawn_env(&gemini_home, proxy_port, settings.ide_force_http1);
-    let args = build_acp_spawn_args(&gemini_home, dangerously_skip_permissions, extra_args);
-
-    Ok(PreparedAcpProfile {
-        account_id: account.id.clone(),
-        account_email: account.email.clone(),
-        account_alias: account.cli_alias.clone(),
-        proxy_name: proxy.name.clone(),
+    let url = format!("http://127.0.0.1:{proxy_port}");
+    prepare_acp_profile_for_target(
+        store,
+        account,
+        proxy.name.clone(),
         proxy_port,
-        gemini_home,
-        token_file_path,
-        env_vars,
-        args,
-    })
+        &ProxyTarget::LocalPort(proxy_port),
+        Some(&url),
+        settings,
+        dangerously_skip_permissions,
+        extra_args,
+    )
+    .await
 }
 
 /// 若 `agy acp` 在长会话中自动刷新了隔离目录里的 `antigravity-oauth-token`，

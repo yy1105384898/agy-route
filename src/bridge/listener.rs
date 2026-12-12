@@ -159,7 +159,10 @@ pub async fn spawn_ide_router_listener(
                                 st.total_conns.fetch_add(1, Ordering::Relaxed);
                                 let route = slot.read().await.clone();
                                 let policy = p_slot.read().await.clone();
-                                let res = if policy.is_global() {
+                                let res = if !policy.proxy_egress_enabled {
+                                    // 账号代理出口已关闭：跳过账号节点绑定检查，直接按分流策略走前置代理或本机直连
+                                    handle_client_routed(stream, None, &st, true, Some(policy), None).await
+                                } else if policy.is_global() {
                                     match route {
                                         None => reject_fail_closed(stream, &st, "IDE 动态路由尚未绑定任何账号出口（Fail-Closed 已拒连）").await,
                                         Some(entry) if !entry.node.enabled => {

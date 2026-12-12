@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::bridge::BridgeManager;
 use crate::core::autoswitch::{
-    AutoSwitchCandidate, cdp_evaluate_once, rank_auto_switch_candidates_with_order,
+    AutoSwitchCandidate, cdp_evaluate_once, rank_auto_switch_candidates_with_egress,
 };
 use crate::core::cdp_client::CdpClient;
 use crate::core::fingerprint::desktop_user_data_dir;
@@ -1020,6 +1020,16 @@ async fn handle_rpc_request(
                 .and_then(|pid| proxies.iter().find(|p| p.id == pid));
             let router_port = app_settings.ide_router_port;
             let router_listening = cb.bridge.has_local_ide_router(router_port).await;
+            let hop_label = if !app_settings.proxy_egress_enabled {
+                Some(
+                    crate::bridge::probe::ProxyTarget::from_hop_setting(
+                        &app_settings.default_local_hop,
+                    )
+                    .display_label(),
+                )
+            } else {
+                None
+            };
             Ok(json!({
                 "ok": true,
                 "enabled": false,
@@ -1027,13 +1037,18 @@ async fn handle_rpc_request(
                 "canRelaunch": true,
                 "agSwitchManaged": true,
                 "managedByAgSwitch": true,
+                "proxyEgressEnabled": app_settings.proxy_egress_enabled,
                 "routerListening": router_listening,
                 "routerPort": router_port,
                 "ideRouterPort": router_port,
                 "activeForceHttp1": app_settings.ide_force_http1,
                 "activeEmail": active_email,
-                "proxyName": bound_proxy.map(|p| p.name.clone()),
-                "egressIp": bound_proxy.and_then(|p| p.last_egress_ip.clone()),
+                "proxyName": hop_label.or_else(|| bound_proxy.map(|p| p.name.clone())),
+                "egressIp": if app_settings.proxy_egress_enabled {
+                    bound_proxy.and_then(|p| p.last_egress_ip.clone())
+                } else {
+                    None
+                },
                 "shortcutInstalled": is_ide_shortcut_installed(),
             }))
         }
@@ -1050,13 +1065,20 @@ async fn handle_rpc_request(
                 }
             }
             let router_port = app_settings.ide_router_port;
-            if !cb.bridge.has_local_ide_router(router_port).await {
-                return Ok(json!({
-                    "ok": false,
-                    "portUnreachable": true,
-                    "error": format!("agy-route 动态路由口 127.0.0.1:{router_port} 暂未在线，请先检查托盘守护"),
-                }));
-            }
+            let launch_port = if app_settings.proxy_egress_enabled
+                || !app_settings.default_local_hop.trim().is_empty()
+            {
+                if !cb.bridge.has_local_ide_router(router_port).await {
+                    return Ok(json!({
+                        "ok": false,
+                        "portUnreachable": true,
+                        "error": format!("agy-route 动态路由口 127.0.0.1:{router_port} 暂未在线，请先检查托盘守护"),
+                    }));
+                }
+                Some(router_port)
+            } else {
+                None
+            };
             let settings_for_launch = app_settings.clone();
             let switch_lock = cb.switch_lock.clone();
             tokio::spawn(async move {
@@ -1065,11 +1087,14 @@ async fn handle_rpc_request(
                 let _ = tokio::task::spawn_blocking(move || {
                     match crate::core::process::close_desktop_processes(SwitchTarget::Classic, 12) {
                         Ok(_) => {
-                            if let Err(e) = crate::core::process::launch_desktop_with_proxy(
-                                SwitchTarget::Classic,
-                                router_port,
-                                &settings_for_launch,
-                            ) {
+                            if let Err(e) =
+                                crate::core::process::launch_desktop_with_optional_proxy_args(
+                                    SwitchTarget::Classic,
+                                    launch_port,
+                                    &settings_for_launch,
+                                    &[],
+                                )
+                            {
                                 tracing::warn!("proxy.relaunch 拉起新 IDE 失败: {e}");
                             }
                         }
@@ -1388,18 +1413,25 @@ async fn handle_rpc_request(
             };
             let mut refreshed_msg: Option<String> = None;
             if let Some(acc) = target_acc {
-                let proxy = crate::core::switcher::resolve_bound_proxy(&cb.store, &acc)
-                    .map_err(|e| anyhow!("{} 未绑定可用出口节点，无法刷新额度: {e}", acc.email))?;
-                let port = cb.bridge.ensure_node_running(&proxy).await?;
-                let (fresh_tok, _) =
-                    crate::core::oauth::ensure_fresh_token_via_bridge(&acc.token, port).await?;
-                let (mut snap, resolved_pid) = crate::core::quota::fetch_single_account_quota(
-                    &fresh_tok.access_token,
-                    acc.token.project_id.as_deref(),
-                    port,
-                    &app_settings.hub_user_agent(),
+                let (http_target, proxy_opt) = crate::core::switcher::resolve_account_http_target(
+                    &cb.store,
+                    &cb.bridge,
+                    &app_settings,
+                    &acc,
                 )
-                .await?;
+                .await
+                .map_err(|e| anyhow!("{} 未绑定可用出口节点，无法刷新额度: {e}", acc.email))?;
+                let (fresh_tok, _) =
+                    crate::core::oauth::ensure_fresh_token_via_target(&acc.token, &http_target)
+                        .await?;
+                let (mut snap, resolved_pid) =
+                    crate::core::quota::fetch_single_account_quota_via_target(
+                        &fresh_tok.access_token,
+                        acc.token.project_id.as_deref(),
+                        &http_target,
+                        &app_settings.hub_user_agent(),
+                    )
+                    .await?;
                 crate::core::quota::preserve_tier_if_lca_missing(&mut snap, acc.quota.as_ref());
                 crate::core::quota::preserve_cached_gemini_group_if_missing(
                     &mut snap,
@@ -1413,7 +1445,11 @@ async fn handle_rpc_request(
                 updated.quota = Some(snap.clone());
                 cb.store.upsert_account(&updated)?;
                 cb.store.save_quota_snapshot(&updated.id, &snap)?;
-                let msg = format!("已通过 {} 刷新 {} 配额", proxy.name, updated.email);
+                let via_label = proxy_opt
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| http_target.display_label());
+                let msg = format!("已通过 {via_label} 刷新 {} 配额", updated.email);
                 (cb.on_toast)(true, msg.clone());
                 (cb.on_state_changed)();
                 refreshed_msg = Some(msg);
@@ -1459,7 +1495,7 @@ async fn handle_rpc_request(
             } else {
                 0
             };
-            let ranked: Vec<AutoSwitchCandidate> = rank_auto_switch_candidates_with_order(
+            let ranked: Vec<AutoSwitchCandidate> = rank_auto_switch_candidates_with_egress(
                 &accounts,
                 &proxies,
                 None,
@@ -1471,6 +1507,8 @@ async fn handle_rpc_request(
                 app_settings.auto_switch_trigger_pct,
                 &app_settings.auto_switch_order,
                 app_settings.auto_switch_fallback_pool,
+                app_settings.proxy_egress_enabled,
+                &app_settings.default_local_hop,
                 now_secs,
             );
             let snap = accounts_snapshot_json(cb).await;

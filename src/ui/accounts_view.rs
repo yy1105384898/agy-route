@@ -110,6 +110,7 @@ pub fn render(
     let this_table = this.clone();
     let this_import = this.clone();
     let this_batch_import = this.clone();
+    let this_export = this.clone();
     let this_relay_order = this.clone();
     let this_refresh_all = this.clone();
     let ordered_count = ws
@@ -298,7 +299,11 @@ pub fn render(
                             let _ = this_refresh_all.update(cx, |w, cx| {
                                 w.set_toast(
                                     crate::ui::workspace::ToastKind::Ok,
-                                    "正在一键刷新所有已绑出口账号的配额…",
+                                    if w.settings.proxy_egress_enabled {
+                                        "正在一键刷新所有已绑出口账号的配额…"
+                                    } else {
+                                        "正在一键刷新所有可用账号的配额…"
+                                    },
                                 );
                                 w.send_cmd(BackendCmd::RefreshAllDueQuotas { force_all: true });
                                 cx.notify();
@@ -338,6 +343,35 @@ pub fn render(
                             palette.accent_indigo,
                         ))
                         .child("批量导入"),
+                )
+                .child(
+                    h_flex()
+                        .id("btn-acc-export")
+                        .test_support()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.card_solid_bg)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.subtle_bg))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .on_click(move |_, _, cx| {
+                            let _ = this_export.update(cx, |w, cx| {
+                                w.open_export_modal(cx);
+                            });
+                        })
+                        .child(lucide_icon(
+                            CatalogIcon::Download,
+                            13.,
+                            palette.accent_indigo,
+                        ))
+                        .child("导出凭证"),
                 )
                 .child(
                     h_flex()
@@ -956,9 +990,10 @@ fn render_account_card(
         .is_some_and(|q| q.validation_required || q.short_issue_badge() == Some("需验证"));
     let has_bound_browser = ws.has_bound_browser_dir(acc);
     let is_muted = acc.disabled || is_banned;
-    let can_refresh =
-        proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true)) && !acc.disabled;
-    let can_open_browser = proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
+    let egress_enabled = ws.settings.proxy_egress_enabled;
+    let can_open_browser =
+        !egress_enabled || proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
+    let can_refresh = can_open_browser && !acc.disabled;
     let can_switch = can_refresh && !has_issue;
     let can_switch_ide = can_switch && !is_active;
     let ide_armed = ws.is_ide_switch_armed(&acc.id);
@@ -1222,8 +1257,75 @@ fn render_account_card(
             ),
     );
 
-    // 2. 专属 1:1 桥接状态条
-    let proxy_strip: AnyElement = match proxy {
+    // 2. 专属 1:1 桥接状态条（关闭账号代理出口时统一展示前置代理 / 直连）
+    let proxy_strip: AnyElement = if !egress_enabled {
+        let fallback_label = ws.egress_fallback_label();
+        let hop_direct = ws.settings.default_local_hop.trim().is_empty();
+        let hop_ok = hop_direct || ws.hop_status.online;
+        h_flex()
+            .id(SharedString::from(format!("acc-egress-off-{}", acc.id)))
+            .w_full()
+            .px(px(10.))
+            .py(px(7.))
+            .rounded_xl()
+            .bg(palette.muted_surface_bg)
+            .border_1()
+            .border_color(palette.border)
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(palette.subtle_bg))
+            .on_click(move |_, window, cx| {
+                let _ = this_detail2.update(cx, |w, cx| {
+                    w.switch_tab(crate::ui::workspace::NavTab::Routing, window, cx);
+                });
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(status_dot(
+                        if hop_ok {
+                            palette.status_ok
+                        } else {
+                            palette.status_warn
+                        },
+                        hop_ok,
+                        7.,
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded_md()
+                            .bg(palette.ok_tint)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.status_ok)
+                            .child("代理出口已关"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .truncate()
+                            .child(format!("走 {fallback_label}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(palette.text_muted)
+                    .child("分流 →"),
+            )
+            .into_any_element()
+    } else {
+        match proxy {
         Some(p) => {
             let up = ws.is_bridge_listening(&p.id);
             let hk_bad = p.hk_redirected == Some(true);
@@ -1347,6 +1449,7 @@ fn render_account_card(
                     .child("去绑定 →"),
             )
             .into_any_element(),
+        }
     };
     card = card.child(proxy_strip);
 
@@ -1780,7 +1883,9 @@ fn render_table_view(
             .as_ref()
             .is_some_and(|q| q.validation_required || q.short_issue_badge() == Some("需验证"));
         let has_bound_browser = ws.has_bound_browser_dir(acc);
-        let can_open_browser = proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
+        let egress_enabled = ws.settings.proxy_egress_enabled;
+        let can_open_browser =
+            !egress_enabled || proxy.is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
         let can_refresh = can_open_browser && !acc.disabled;
         let can_switch = can_refresh && !has_issue;
         let (w_pct, h_pct) = extract_w_5h_summary(acc);
@@ -1805,14 +1910,18 @@ fn render_table_view(
         let this_app = this.clone();
         let this_dis = this.clone();
 
-        let proxy_desc = match proxy {
-            Some(p) => format!(
-                ":{} {} · {}",
-                p.effective_port(),
-                p.name,
-                p.last_egress_ip.as_deref().unwrap_or("待实测")
-            ),
-            None => "未绑定出口（已锁定）".into(),
+        let proxy_desc = if !egress_enabled {
+            format!("出口已关 · {}", ws.egress_fallback_label())
+        } else {
+            match proxy {
+                Some(p) => format!(
+                    ":{} {} · {}",
+                    p.effective_port(),
+                    p.name,
+                    p.last_egress_ip.as_deref().unwrap_or("待实测")
+                ),
+                None => "未绑定出口（已锁定）".into(),
+            }
         };
 
         table = table.child(

@@ -750,10 +750,83 @@ pub fn render(
         grid.into_any_element()
     };
 
+    let egress_off_banner = if !ws.settings.proxy_egress_enabled {
+        let this_reopen = this.clone();
+        let target_desc = ws.egress_fallback_label();
+        Some(
+            h_flex()
+                .w_full()
+                .mb(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded_2xl()
+                .bg(palette.warn_tint)
+                .border_1()
+                .border_color(palette.status_warn.opacity(0.45))
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(status_dot(palette.accent_amber, true, 7.))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(format!(
+                                            "账号代理出口已关闭 · 当前走 {target_desc}"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .child("已停止全部本地 :109XX 节点桥接，避免与本机 Clash 链式套娃；下方节点配置与历史绑定均已保留，随时可重新开启。"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("proxies-reopen-egress")
+                        .flex_shrink_0()
+                        .px(px(11.))
+                        .py(px(5.5))
+                        .rounded_lg()
+                        .bg(palette.card_solid_bg)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.subtle_bg))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .on_click(move |_, _, cx| {
+                            let _ = this_reopen.update(cx, |w, cx| {
+                                w.toggle_proxy_egress(true, cx);
+                            });
+                        })
+                        .child("重新开启代理出口"),
+                ),
+        )
+    } else {
+        None
+    };
+
     v_flex()
         .size_full()
         .min_h_0()
         .child(header)
+        .when_some(egress_off_banner, |el, b| el.child(b))
         .child(filter_bar)
         .child(
             div()

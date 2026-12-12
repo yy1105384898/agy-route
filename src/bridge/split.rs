@@ -99,6 +99,8 @@ pub enum RouteMatchReason {
     DefaultFallbackHop,
     DefaultFallbackDirect,
     DefaultFallbackNoHop,
+    EgressDisabledHop,
+    EgressDisabledDirect,
 }
 
 impl RouteMatchReason {
@@ -117,6 +119,8 @@ impl RouteMatchReason {
             Self::DefaultFallbackHop => "未命中规则 · 默认走前置代理",
             Self::DefaultFallbackDirect => "未命中规则 · 默认本机直连",
             Self::DefaultFallbackNoHop => "未命中规则 · 未配跳板直连",
+            Self::EgressDisabledHop => "代理出口已关闭 · 走前置代理",
+            Self::EgressDisabledDirect => "代理出口已关闭 · 本机直连",
         }
     }
 }
@@ -219,6 +223,8 @@ impl OutboundDecision {
 /// IDE 动态路由 (:18921) 的实时出站分流策略（支持保存配置后无重启热更新）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdeSplitPolicy {
+    /// 是否启用账号专属代理出口（false 时清理账号代理层，原本走账号出口的流量统一改走前置代理 / 本机直连）
+    pub proxy_egress_enabled: bool,
     /// "split" | "global"
     pub mode: String,
     /// "auto" | "direct"（决定除内置与自定义规则外，未命中域名的默认去向）
@@ -235,6 +241,7 @@ pub struct IdeSplitPolicy {
 impl Default for IdeSplitPolicy {
     fn default() -> Self {
         Self {
+            proxy_egress_enabled: true,
             mode: DEFAULT_IDE_ROUTE_MODE.to_string(),
             fallback: DEFAULT_IDE_SPLIT_FALLBACK.to_string(),
             default_local_hop: String::new(),
@@ -259,6 +266,7 @@ impl IdeSplitPolicy {
             "auto".to_string()
         };
         Self {
+            proxy_egress_enabled: s.proxy_egress_enabled,
             mode,
             fallback,
             default_local_hop: s.default_local_hop.trim().to_string(),
@@ -277,6 +285,22 @@ impl IdeSplitPolicy {
         !self.default_local_hop.trim().is_empty()
     }
 
+    /// 代理出口关闭时，原本走账号出口的流量直接收敛到前置代理（未配前置跳板时回落本机直连）。
+    fn egress_disabled_outbound(&self) -> (OutboundDecision, RouteMatchReason) {
+        let hop = self.default_local_hop.trim();
+        if !hop.is_empty() {
+            (
+                OutboundDecision::LocalHop(hop.to_string()),
+                RouteMatchReason::EgressDisabledHop,
+            )
+        } else {
+            (
+                OutboundDecision::Direct,
+                RouteMatchReason::EgressDisabledDirect,
+            )
+        }
+    }
+
     /// 决定目标主机 `raw_host` 的出站路线。
     pub fn decide(&self, raw_host: &str) -> OutboundDecision {
         self.decide_with_reason(raw_host).0
@@ -286,7 +310,61 @@ impl IdeSplitPolicy {
     pub fn decide_with_reason(&self, raw_host: &str) -> (OutboundDecision, RouteMatchReason) {
         let host = normalize_host(raw_host);
         if host.is_empty() {
-            return (OutboundDecision::AccountProxy, RouteMatchReason::GlobalMode);
+            return if self.proxy_egress_enabled {
+                (OutboundDecision::AccountProxy, RouteMatchReason::GlobalMode)
+            } else {
+                self.egress_disabled_outbound()
+            };
+        }
+
+        // 账号代理出口已关闭：彻底跳过账号出口代理节点，复用现存前置代理与直连分流设置
+        if !self.proxy_egress_enabled {
+            if is_local_or_private_host(&host) {
+                return (OutboundDecision::Direct, RouteMatchReason::BuiltinLocal);
+            }
+            if self.is_global() {
+                return self.egress_disabled_outbound();
+            }
+            // Google 核心与周边、自定义账号域与公网纯 IP 均收敛到前置代理（未配则直连）
+            if matches_google_core_host(&host) {
+                return self.egress_disabled_outbound();
+            }
+            let best_acc = longest_matching_suffix_len(&host, &self.extra_account_domains);
+            let best_dir = longest_matching_suffix_len(&host, &self.direct_domains);
+            let best_hop = longest_matching_suffix_len(&host, &self.hop_domains);
+            let max_len = best_acc.max(best_dir).max(best_hop);
+            if max_len > 0 {
+                if best_acc == max_len {
+                    return self.egress_disabled_outbound();
+                }
+                if best_dir == max_len {
+                    return (OutboundDecision::Direct, RouteMatchReason::CustomDirect);
+                }
+                if best_hop == max_len {
+                    let hop = self.default_local_hop.trim();
+                    return if !hop.is_empty() {
+                        (
+                            OutboundDecision::LocalHop(hop.to_string()),
+                            RouteMatchReason::CustomHop,
+                        )
+                    } else {
+                        (
+                            OutboundDecision::Direct,
+                            RouteMatchReason::CustomHopNoUpstream,
+                        )
+                    };
+                }
+            }
+            if matches_any_suffix(&host, &self.bypass_domains) {
+                return (self.non_google_outbound().0, RouteMatchReason::LegacyBypass);
+            }
+            if matches_any_static(&host, GOOGLE_ADJACENT_SUFFIXES) {
+                return self.egress_disabled_outbound();
+            }
+            if host.parse::<IpAddr>().is_ok() {
+                return self.egress_disabled_outbound();
+            }
+            return self.non_google_outbound();
         }
 
         // 全局模式：全部流量一律走当前账号专属代理（Fail-Closed）
@@ -781,5 +859,39 @@ mod tests {
                 "{non_google} must not be falsely matched as Google ccTLD"
             );
         }
+    }
+
+    #[test]
+    fn egress_disabled_routes_google_to_local_hop_and_preserves_split_direct_rules() {
+        let mut s = AppSettings::default();
+        s.proxy_egress_enabled = false;
+        s.ide_route_mode = "split".into();
+        s.ide_split_fallback = "auto".into();
+        s.default_local_hop = "127.0.0.1:7890".into();
+        s.ide_split_direct_domains = "aliyun.com".into();
+        s.ide_split_extra_account_domains = "claude.ai".into();
+
+        let policy = IdeSplitPolicy::from_settings(&s);
+        let (dec, reason) = policy.decide_with_reason("daily-cloudcode-pa.googleapis.com");
+        assert_eq!(dec, OutboundDecision::LocalHop("127.0.0.1:7890".into()));
+        assert_eq!(reason, RouteMatchReason::EgressDisabledHop);
+
+        assert_eq!(
+            policy.decide("api.claude.ai"),
+            OutboundDecision::LocalHop("127.0.0.1:7890".into())
+        );
+        assert_eq!(policy.decide("ecs.aliyun.com"), OutboundDecision::Direct);
+        assert_eq!(policy.decide("127.0.0.1"), OutboundDecision::Direct);
+        assert_eq!(
+            policy.decide("github.com"),
+            OutboundDecision::LocalHop("127.0.0.1:7890".into())
+        );
+
+        // 未配置前置跳板时回落本机直连
+        s.default_local_hop.clear();
+        let direct_policy = IdeSplitPolicy::from_settings(&s);
+        let (dec2, reason2) = direct_policy.decide_with_reason("accounts.google.com");
+        assert_eq!(dec2, OutboundDecision::Direct);
+        assert_eq!(reason2, RouteMatchReason::EgressDisabledDirect);
     }
 }

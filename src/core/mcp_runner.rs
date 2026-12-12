@@ -26,13 +26,14 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::core::autoswitch::rank_auto_switch_candidates_with_order;
+use crate::bridge::probe::ProxyTarget;
+use crate::core::autoswitch::rank_auto_switch_candidates_with_egress;
 use crate::core::fingerprint::{read_current_agy_installation_id, write_agy_installation_id};
 use crate::core::keyring_win::{
     read_system_keyring_raw, write_and_verify_system_keyring, write_system_keyring_raw,
 };
 use crate::core::models::{AccountRecord, AppSettings};
-use crate::core::oauth::refresh_access_token_via_bridge;
+use crate::core::oauth::refresh_access_token_via_target;
 use crate::core::process::{ProcessTreeGuard as WorkerProcessTreeGuard, find_agy_executable};
 use crate::core::storage::Store;
 use crate::core::switcher::{
@@ -362,7 +363,7 @@ impl McpJobManager {
 
         let now = Utc::now().timestamp();
         let floor = settings.mcp_quota_floor_pct.clamp(0, 80);
-        let ranked = rank_auto_switch_candidates_with_order(
+        let ranked = rank_auto_switch_candidates_with_egress(
             &accounts,
             &proxies,
             None,
@@ -374,9 +375,12 @@ impl McpJobManager {
             0,
             &settings.auto_switch_order,
             true,
+            settings.proxy_egress_enabled,
+            &settings.default_local_hop,
             now,
         );
 
+        let hop_target = ProxyTarget::from_hop_setting(&settings.default_local_hop);
         let mut rows = Vec::new();
         for (idx, acc) in accounts.iter().enumerate() {
             if acc.disabled {
@@ -385,18 +389,24 @@ impl McpJobManager {
             if !is_account_exposed_to_mcp(acc, &settings) {
                 continue;
             }
-            let Some(ref pid) = acc.bound_proxy_id else {
-                continue;
-            };
-            let Some(proxy) = proxies.iter().find(|p| p.id == *pid) else {
-                continue;
-            };
-            if !proxy.enabled || proxy.hk_redirected == Some(true) {
-                continue;
-            }
             if acc.quota.as_ref().is_some_and(|q| q.has_ide_issue()) {
                 continue;
             }
+            let (proxy_name, port, port_online) = if settings.proxy_egress_enabled {
+                let Some(ref pid) = acc.bound_proxy_id else {
+                    continue;
+                };
+                let Some(proxy) = proxies.iter().find(|p| p.id == *pid) else {
+                    continue;
+                };
+                if !proxy.enabled || proxy.hk_redirected == Some(true) {
+                    continue;
+                }
+                let p = proxy.effective_port();
+                (proxy.name.clone(), p, is_local_port_open(p))
+            } else {
+                (hop_target.display_label(), 0, true)
+            };
             let queue_pos = settings
                 .auto_switch_order
                 .iter()
@@ -405,8 +415,6 @@ impl McpJobManager {
             let is_active = active_email
                 .as_deref()
                 .is_some_and(|e| e.eq_ignore_ascii_case(&acc.email));
-            let port = proxy.effective_port();
-            let port_online = is_local_port_open(port);
             let cand = ranked.iter().find(|c| c.account_id == acc.id);
             let min_pct = account_min_effective_quota_pct(acc, now);
             let quota_protected = floor > 0 && min_pct.is_some_and(|p| p <= floor);
@@ -417,7 +425,7 @@ impl McpJobManager {
                 "tier": acc.tier_label(),
                 "is_current_ide_account": is_active,
                 "queue_position": queue_pos,
-                "proxy_name": proxy.name,
+                "proxy_name": proxy_name,
                 "proxy_port": port,
                 "proxy_online": port_online,
                 "quota_5h_pct": cand.map(|c| (c.score_5h * 100.0).round() as i32),
@@ -479,36 +487,45 @@ impl McpJobManager {
         // 1.5 MCP 暴露白名单 + 额度保护止损线硬门禁
         check_mcp_account_policy(&account, &settings, now)?;
 
-        // 2. Fail-Closed 校验专属 :109XX 单号隔离端口在线（严禁走 :18921 共享口或直连）
-        let proxy = resolve_bound_proxy(&store, &account)?;
-        let single_port = proxy.effective_port();
-        if !is_local_port_open(single_port) {
-            // 尝试唤醒守护重载一次桥接端口
-            let _ = crate::cli::ensure_daemon_running(settings.control_port);
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while Instant::now() < deadline && !is_local_port_open(single_port) {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-        }
-        if !is_local_port_open(single_port) {
-            bail!(
-                "账号 {} 的专属隔离桥接端口 127.0.0.1:{single_port} ({}) 未监听，已 Fail-Closed 阻断启动（请确认 agy-route 托盘守护在线）",
-                account.email,
-                proxy.name
-            );
-        }
+        // 2. 解析出站路径：开启代理出口时 Fail-Closed 校验专属 :109XX 端口在线；关闭时走前置代理 / 本机直连
+        let (http_target, proxy_name, single_port): (ProxyTarget, String, u16) =
+            if settings.proxy_egress_enabled {
+                let proxy = resolve_bound_proxy(&store, &account)?;
+                let port = proxy.effective_port();
+                if !is_local_port_open(port) {
+                    // 尝试唤醒守护重载一次桥接端口
+                    let _ = crate::cli::ensure_daemon_running(settings.control_port);
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while Instant::now() < deadline && !is_local_port_open(port) {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                }
+                if !is_local_port_open(port) {
+                    bail!(
+                        "账号 {} 的专属隔离桥接端口 127.0.0.1:{port} ({}) 未监听，已 Fail-Closed 阻断启动（请确认 agy-route 托盘守护在线）",
+                        account.email,
+                        proxy.name
+                    );
+                }
+                (ProxyTarget::LocalPort(port), proxy.name, port)
+            } else {
+                let t = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                let label = t.display_label();
+                (t, label, 0)
+            };
 
-        // 3. 预刷新满血 60 分钟 Token（经该账号专属 :109XX 出口，统一归一化秒/毫秒时间戳，确保任务期内不触发 refresh 回写 Keyring）
+        // 3. 预刷新满血 60 分钟 Token（经当前出站路径，统一归一化秒/毫秒时间戳，确保任务期内不触发 refresh 回写 Keyring）
         let exp_secs = crate::core::oauth::normalize_expiry_secs(account.token.expiry_timestamp);
         let remaining_secs = exp_secs.saturating_sub(now);
         if remaining_secs < FRESH_TOKEN_MIN_REMAINING_SECS
             || account.token.access_token.trim().is_empty()
         {
-            let fresh = refresh_access_token_via_bridge(&account.token, single_port)
+            let fresh = refresh_access_token_via_target(&account.token, &http_target)
                 .await
                 .with_context(|| {
                     format!(
-                        "经专属端口 :{single_port} 预刷新 {} 的满血令牌失败",
+                        "经 {} 预刷新 {} 的满血令牌失败",
+                        http_target.display_label(),
                         account.email
                     )
                 })?;
@@ -562,21 +579,22 @@ impl McpJobManager {
         let _ = std::fs::remove_file(&log_file);
 
         let agy_exe = find_agy_executable(&settings);
-        let proxy_url = format!("http://127.0.0.1:{single_port}");
+        let worker_proxy_url = if settings.proxy_egress_enabled {
+            Some(format!("http://127.0.0.1:{single_port}"))
+        } else if !settings.default_local_hop.trim().is_empty()
+            && is_local_port_open(settings.ide_router_port)
+        {
+            // 优先复用 :18921 本地分流口（兼容纯 SOCKS5/混合跳板并保留直连例外规则）
+            Some(format!("http://127.0.0.1:{}", settings.ide_router_port))
+        } else {
+            http_target.env_proxy_url()
+        };
 
         let mut cmd = Command::new(&agy_exe);
         cmd.current_dir(&cwd_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env("HTTP_PROXY", &proxy_url)
-            .env("HTTPS_PROXY", &proxy_url)
-            .env("ALL_PROXY", &proxy_url)
-            .env("http_proxy", &proxy_url)
-            .env("https_proxy", &proxy_url)
-            .env("all_proxy", &proxy_url)
-            .env("NO_PROXY", "127.0.0.1,localhost,::1")
-            .env("no_proxy", "127.0.0.1,localhost,::1")
             .arg("--log-file")
             .arg(&log_file)
             .arg("--output-format")
@@ -585,6 +603,29 @@ impl McpJobManager {
             .arg(format!("{timeout_secs}s"))
             .arg("--mode")
             .arg(&effective_mode);
+        if let Some(ref proxy_url) = worker_proxy_url {
+            cmd.env("HTTP_PROXY", proxy_url)
+                .env("HTTPS_PROXY", proxy_url)
+                .env("ALL_PROXY", proxy_url)
+                .env("http_proxy", proxy_url)
+                .env("https_proxy", proxy_url)
+                .env("all_proxy", proxy_url)
+                .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                .env("no_proxy", "127.0.0.1,localhost,::1")
+                .env("NODE_USE_ENV_PROXY", "1");
+        } else {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "NODE_USE_ENV_PROXY",
+            ] {
+                cmd.env_remove(k);
+            }
+        }
 
         if settings.ide_force_http1 {
             cmd.env("GODEBUG", "http2client=0");
@@ -685,7 +726,7 @@ impl McpJobManager {
             status: "running".into(),
             account_email: account.email.clone(),
             account_alias: account.cli_alias.clone(),
-            proxy_name: proxy.name.clone(),
+            proxy_name,
             proxy_port: single_port,
             cwd: cwd_str,
             mode: if req.dangerously_skip_permissions {
@@ -1015,7 +1056,7 @@ fn resolve_mcp_target_account(
         let effective_floor = settings
             .auto_switch_min_pct
             .max(settings.mcp_quota_floor_pct.clamp(0, 80));
-        let candidates = rank_auto_switch_candidates_with_order(
+        let candidates = rank_auto_switch_candidates_with_egress(
             &exposed_accounts,
             &proxies,
             None,
@@ -1027,6 +1068,8 @@ fn resolve_mcp_target_account(
             settings.mcp_quota_floor_pct.clamp(0, 80),
             &settings.auto_switch_order,
             settings.auto_switch_fallback_pool,
+            settings.proxy_egress_enabled,
+            &settings.default_local_hop,
             now,
         );
         let best = candidates

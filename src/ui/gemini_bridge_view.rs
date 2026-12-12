@@ -211,11 +211,13 @@ pub fn render(
     let tun_use_proxy = ws.settings.gemini_bridge_use_proxy_for_tunnel;
     let auto_inject_addon = ws.settings.gemini_bridge_auto_inject_addon;
 
-    // 4. 筛选健康且已绑定出口的账号列表供一键隔离打开 Gemini Web
+    // 4. 筛选可用账号列表供一键隔离打开 Gemini Web（关闭代理出口时无需绑定独立节点）
+    let egress_enabled = ws.settings.proxy_egress_enabled;
+    let fallback_label = ws.egress_fallback_label();
     let mut ready_accounts: Vec<&crate::core::models::AccountRecord> = ws
         .accounts
         .iter()
-        .filter(|a| !a.disabled && a.bound_proxy_id.is_some())
+        .filter(|a| !a.disabled && (!egress_enabled || a.bound_proxy_id.is_some()))
         .collect();
     ready_accounts.sort_by(|a, b| {
         let rank = |acc: &crate::core::models::AccountRecord| {
@@ -245,19 +247,27 @@ pub fn render(
                 .border_color(palette.border)
                 .text_size(px(12.))
                 .text_color(palette.text_muted)
-                .child("暂无已绑定专属出口代理的可用账号。请先在「账号」页为用于 Gemini Web 的账号绑定独立代理节点。"),
+                .child(if egress_enabled {
+                    "暂无已绑定专属出口代理的可用账号。请先在「账号」页为用于 Gemini Web 的账号绑定独立代理节点。"
+                } else {
+                    "暂无可用账号。请先在「账号」页添加或启用账号。"
+                }),
         );
     } else {
         for chunk in ready_accounts.chunks(2) {
             let mut row = h_flex().w_full().gap(px(8.)).items_stretch();
             for acc in chunk {
                 let proxy = ws.proxy_for(acc.bound_proxy_id.as_deref());
-                let proxy_desc = proxy
-                    .map(|p| {
-                        let ip = p.last_egress_ip.as_deref().unwrap_or("待探测");
-                        format!("{} · :{} ({ip})", p.name, p.effective_port())
-                    })
-                    .unwrap_or_else(|| "未绑出口".into());
+                let proxy_desc = if !egress_enabled {
+                    fallback_label.clone()
+                } else {
+                    proxy
+                        .map(|p| {
+                            let ip = p.last_egress_ip.as_deref().unwrap_or("待探测");
+                            format!("{} · :{} ({ip})", p.name, p.effective_port())
+                        })
+                        .unwrap_or_else(|| "未绑出口".into())
+                };
                 let profile_running = acc
                     .browser_profile_dir
                     .as_deref()

@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use url::Url;
 
-use crate::bridge::probe::build_bound_http_client;
+use crate::bridge::probe::{ProxyTarget, build_http_client_for_target};
 use crate::core::models::OAuthToken;
 
 // 官方内置个人版客户端（与 Antigravity / agy 一致）
@@ -292,15 +292,16 @@ fn is_transient_status(status: Option<reqwest::StatusCode>) -> bool {
     }
 }
 
-/// 强制通过指定本地桥接端口用 `authorization_code` 换取令牌（含瞬态网络/5xx/429 有限重试）。
-pub async fn exchange_code_via_bridge(
+/// 经指定出站目标（账号桥接端口 / 前置代理 / 直连）用 `authorization_code` 换取令牌。
+pub async fn exchange_code_via_target(
     code: &str,
     redirect_uri: &str,
     client_key: Option<&str>,
-    local_port: u16,
+    target: &ProxyTarget,
 ) -> Result<OAuthToken> {
     let spec = resolve_client(client_key);
-    let client = build_bound_http_client(local_port, 30)?;
+    let client = build_http_client_for_target(target, 30)?;
+    let target_label = target.display_label();
 
     let params = [
         ("client_id", spec.client_id),
@@ -324,7 +325,7 @@ pub async fn exchange_code_via_bridge(
         {
             Ok(r) => r,
             Err(e) => {
-                last_err = Some(anyhow!("经端口 {local_port} 换码网络失败: {e}"));
+                last_err = Some(anyhow!("经 {target_label} 换码网络失败: {e}"));
                 continue;
             }
         };
@@ -354,18 +355,35 @@ pub async fn exchange_code_via_bridge(
     Err(last_err.unwrap_or_else(|| anyhow!("换码失败")))
 }
 
-/// 强制通过指定本地桥接端口拉取 Google 用户邮箱与姓名（与 Antigravity Tools `get_user_info` 一致）。
-pub async fn fetch_userinfo_via_bridge(
-    access_token: &str,
+/// 强制通过指定本地桥接端口用 `authorization_code` 换取令牌（含瞬态网络/5xx/429 有限重试）。
+pub async fn exchange_code_via_bridge(
+    code: &str,
+    redirect_uri: &str,
+    client_key: Option<&str>,
     local_port: u16,
+) -> Result<OAuthToken> {
+    exchange_code_via_target(
+        code,
+        redirect_uri,
+        client_key,
+        &ProxyTarget::LocalPort(local_port),
+    )
+    .await
+}
+
+/// 经指定出站目标拉取 Google 用户邮箱与姓名。
+pub async fn fetch_userinfo_via_target(
+    access_token: &str,
+    target: &ProxyTarget,
 ) -> Result<GoogleUserInfo> {
-    let client = build_bound_http_client(local_port, 15)?;
+    let client = build_http_client_for_target(target, 15)?;
+    let target_label = target.display_label();
     let resp = client
         .get(USERINFO_URL)
         .bearer_auth(access_token)
         .send()
         .await
-        .with_context(|| format!("经端口 {local_port} 拉取 userinfo 失败"))?;
+        .with_context(|| format!("经 {target_label} 拉取 userinfo 失败"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -376,15 +394,24 @@ pub async fn fetch_userinfo_via_bridge(
         .context("解析 userinfo JSON 失败")
 }
 
-/// 强制通过账号专属本地桥接端口刷新 `access_token`。
-pub async fn refresh_access_token_via_bridge(
-    token: &OAuthToken,
+/// 强制通过指定本地桥接端口拉取 Google 用户邮箱与姓名（与 Antigravity Tools `get_user_info` 一致）。
+pub async fn fetch_userinfo_via_bridge(
+    access_token: &str,
     local_port: u16,
+) -> Result<GoogleUserInfo> {
+    fetch_userinfo_via_target(access_token, &ProxyTarget::LocalPort(local_port)).await
+}
+
+/// 经指定出站目标刷新 `access_token`。
+pub async fn refresh_access_token_via_target(
+    token: &OAuthToken,
+    target: &ProxyTarget,
 ) -> Result<OAuthToken> {
     if token.refresh_token.trim().is_empty() {
         bail!("缺少 refresh_token，无法刷新");
     }
-    let client = build_bound_http_client(local_port, 25)?;
+    let client = build_http_client_for_target(target, 25)?;
+    let target_label = target.display_label();
     let primary = resolve_client(token.oauth_client_key.as_deref());
     let mut candidates = vec![primary.clone()];
     for k in [PERSONAL_CLIENT_KEY, AGY_CLI_CLIENT_KEY, GCP_CLIENT_KEY] {
@@ -410,7 +437,7 @@ pub async fn refresh_access_token_via_bridge(
         {
             Ok(r) => r,
             Err(e) => {
-                last_err = Some(anyhow!("经端口 {local_port} 刷新 Token 网络失败: {e}"));
+                last_err = Some(anyhow!("经 {target_label} 刷新 Token 网络失败: {e}"));
                 continue;
             }
         };
@@ -446,6 +473,14 @@ pub async fn refresh_access_token_via_bridge(
     Err(last_err.unwrap_or_else(|| anyhow!("刷新 Token 失败")))
 }
 
+/// 强制通过账号专属本地桥接端口刷新 `access_token`。
+pub async fn refresh_access_token_via_bridge(
+    token: &OAuthToken,
+    local_port: u16,
+) -> Result<OAuthToken> {
+    refresh_access_token_via_target(token, &ProxyTarget::LocalPort(local_port)).await
+}
+
 /// 将可能是秒级或毫秒级的过期时间戳统一归一化为 Unix 秒级时间戳。
 pub fn normalize_expiry_secs(ts: i64) -> i64 {
     if ts > 10_000_000_000 {
@@ -455,18 +490,26 @@ pub fn normalize_expiry_secs(ts: i64) -> i64 {
     }
 }
 
-/// 若令牌为空或距离过期不足 900 秒，经专属代理自动续期。返回 `(更新后 token, 是否发生了刷新)`。
-pub async fn ensure_fresh_token_via_bridge(
+/// 若令牌为空或距离过期不足 900 秒，经指定出站目标自动续期。返回 `(更新后 token, 是否发生了刷新)`。
+pub async fn ensure_fresh_token_via_target(
     token: &OAuthToken,
-    local_port: u16,
+    target: &ProxyTarget,
 ) -> Result<(OAuthToken, bool)> {
     let now = chrono::Utc::now().timestamp();
     let exp_secs = normalize_expiry_secs(token.expiry_timestamp);
     if !token.access_token.is_empty() && exp_secs > now + TOKEN_REFRESH_SKEW_SECS {
         return Ok((token.clone(), false));
     }
-    let refreshed = refresh_access_token_via_bridge(token, local_port).await?;
+    let refreshed = refresh_access_token_via_target(token, target).await?;
     Ok((refreshed, true))
+}
+
+/// 若令牌为空或距离过期不足 900 秒，经专属代理自动续期。返回 `(更新后 token, 是否发生了刷新)`。
+pub async fn ensure_fresh_token_via_bridge(
+    token: &OAuthToken,
+    local_port: u16,
+) -> Result<(OAuthToken, bool)> {
+    ensure_fresh_token_via_target(token, &ProxyTarget::LocalPort(local_port)).await
 }
 
 #[cfg(test)]

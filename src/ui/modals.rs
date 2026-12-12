@@ -4,6 +4,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::core::exporter::{ExportFormat, ExportScope};
 use crate::core::models::BridgeMode;
 use crate::daemon::BackendCmd;
 use crate::ui::assets::{CatalogIcon, lucide_icon};
@@ -238,9 +239,10 @@ pub fn render_account_manage_modal(
         .as_ref()
         .and_then(|q| q.ban_probe_status.as_deref())
         .unwrap_or("未探测");
-    let has_valid_proxy = ws
-        .proxy_for(acc.bound_proxy_id.as_deref())
-        .is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
+    let has_valid_proxy = !ws.settings.proxy_egress_enabled
+        || ws
+            .proxy_for(acc.bound_proxy_id.as_deref())
+            .is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
     let is_banned_acc = acc.quota.as_ref().is_some_and(|q| q.is_banned());
     let is_validation_acc = acc
         .quota
@@ -1179,6 +1181,132 @@ pub fn render_account_manage_modal(
                         )),
                 ),
         )
+        .child({
+            let aid_exp = acc.id.clone();
+            let rt_copy = acc.token.refresh_token.clone();
+            let this_exp = this.clone();
+            let this_copy_rt = this.clone();
+            v_flex()
+                .w_full()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded_xl()
+                .bg(palette.muted_surface_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(lucide_icon(
+                                    CatalogIcon::KeyRound,
+                                    12.5,
+                                    palette.accent_indigo,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.text_primary)
+                                        .child("单号凭证导出"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child("明文凭据 · 请妥善保管"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .id("drawer-export-single-json")
+                                .flex_1()
+                                .py(px(6.5))
+                                .px(px(10.))
+                                .gap(px(5.))
+                                .rounded_lg()
+                                .bg(palette.card_solid_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .on_click(move |_, _, cx| {
+                                    let a = aid_exp.clone();
+                                    let _ = this_exp.update(cx, |w, _| {
+                                        w.send_cmd(BackendCmd::ExportAccountsToFile {
+                                            account_ids: Some(vec![a]),
+                                            format: ExportFormat::Json,
+                                            scope: ExportScope::All,
+                                        });
+                                    });
+                                })
+                                .child(lucide_icon(
+                                    CatalogIcon::Download,
+                                    12.,
+                                    palette.accent_indigo,
+                                ))
+                                .child("导出该号 JSON"),
+                        )
+                        .child(
+                            h_flex()
+                                .id("drawer-copy-single-rt")
+                                .flex_1()
+                                .py(px(6.5))
+                                .px(px(10.))
+                                .gap(px(5.))
+                                .rounded_lg()
+                                .bg(palette.card_solid_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .on_click(move |_, _, cx| {
+                                    let rt = rt_copy.trim().to_string();
+                                    let _ = this_copy_rt.update(cx, |w, cx| {
+                                        if rt.is_empty() {
+                                            w.set_toast(
+                                                ToastKind::Err,
+                                                "该账号未保存有效的 Refresh Token",
+                                            );
+                                        } else {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(rt));
+                                            w.set_toast(
+                                                ToastKind::Ok,
+                                                "已复制明文 Refresh Token 到剪贴板，请妥善保管",
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lucide_icon(
+                                    CatalogIcon::Copy,
+                                    12.,
+                                    palette.text_secondary,
+                                ))
+                                .child("复制 Refresh Token"),
+                        ),
+                )
+        })
         .child(
             h_flex()
                 .w_full()
@@ -1320,6 +1448,8 @@ pub fn render_oauth_modal(
     let camoufox_ready = ws.camoufox.available;
     let is_rt_mode = m.mode == AddAccountMode::RefreshToken;
     let in_progress = m.in_progress;
+    let egress_enabled = ws.settings.proxy_egress_enabled;
+    let fallback_label = ws.egress_fallback_label();
 
     let mut proxy_list = v_flex().w_full().gap(px(5.));
     if total_free == 0 {
@@ -1676,95 +1806,121 @@ pub fn render_oauth_modal(
                             .child("目录导入")
                     }),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .child("选择此账号绑定的代理出口（支持多号共用）："),
-                    )
-                    .when(total_free > 0, |el| {
-                        el.child(
+            .when(!egress_enabled, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .p(px(11.))
+                        .gap(px(8.))
+                        .rounded_xl()
+                        .bg(palette.ok_tint)
+                        .border_1()
+                        .border_color(palette.status_ok.opacity(0.35))
+                        .items_center()
+                        .child(status_dot(palette.status_ok, true, 7.))
+                        .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child(if m.proxy_search_query.is_empty() {
-                                    format!("共 {total_free} 个")
-                                } else {
-                                    format!("匹配 {matched_free} / {total_free}")
-                                }),
-                        )
-                    }),
-            )
-            .when(total_free > 0, |el| {
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(format!(
+                                    "当前已关闭账号代理出口，将直接经 {fallback_label} 完成授权与换票（无需绑定独立代理节点）。"
+                                )),
+                        ),
+                )
+            })
+            .when(egress_enabled, |el| {
                 el.child(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap(px(6.))
-                        .child(div().flex_1().child(Input::new(&m.proxy_search_input)))
-                        .when(!m.proxy_search_query.is_empty(), |el| {
-                            el.child(
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child("选择此账号绑定的代理出口（支持多号共用）："),
+                        )
+                        .when(total_free > 0, |el2| {
+                            el2.child(
                                 div()
-                                    .id("oauth-proxy-search-clear")
-                                    .flex_shrink_0()
-                                    .px(px(9.))
-                                    .py(px(5.5))
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .bg(palette.card_solid_bg)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.subtle_bg))
-                                    .text_size(px(11.5))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = this_clear_oauth_search.update(cx, |w, cx| {
-                                            if let Some(ref mut om) = w.oauth_modal {
-                                                om.proxy_search_query.clear();
-                                                om.proxy_search_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx);
-                                                });
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child("清空"),
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child(if m.proxy_search_query.is_empty() {
+                                        format!("共 {total_free} 个")
+                                    } else {
+                                        format!("匹配 {matched_free} / {total_free}")
+                                    }),
                             )
                         }),
                 )
-            })
-            .when_some(
-                selected_proxy_label.filter(|_| !m.proxy_search_query.is_empty()),
-                |el, lbl| {
-                    el.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(palette.accent_indigo)
-                            .child(format!("当前已选出口：{lbl}")),
+                .when(total_free > 0, |el2| {
+                    el2.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().child(Input::new(&m.proxy_search_input)))
+                            .when(!m.proxy_search_query.is_empty(), |el3| {
+                                el3.child(
+                                    div()
+                                        .id("oauth-proxy-search-clear")
+                                        .flex_shrink_0()
+                                        .px(px(9.))
+                                        .py(px(5.5))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.card_solid_bg)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.subtle_bg))
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = this_clear_oauth_search.update(cx, |w, cx| {
+                                                if let Some(ref mut om) = w.oauth_modal {
+                                                    om.proxy_search_query.clear();
+                                                    om.proxy_search_input.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx);
+                                                    });
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("清空"),
+                                )
+                            }),
                     )
-                },
-            )
-            .child(
-                div()
-                    .w_full()
-                    .on_scroll_wheel(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .id("oauth-proxy-scroll")
-                            .max_h(px(195.))
-                            .overflow_y_scroll()
-                            .pr(px(3.))
-                            .child(proxy_list),
-                    ),
-            )
+                })
+                .when_some(
+                    selected_proxy_label.filter(|_| !m.proxy_search_query.is_empty()),
+                    |el2, lbl| {
+                        el2.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.accent_indigo)
+                                .child(format!("当前已选出口：{lbl}")),
+                        )
+                    },
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .on_scroll_wheel(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id("oauth-proxy-scroll")
+                                .max_h(px(195.))
+                                .overflow_y_scroll()
+                                .pr(px(3.))
+                                .child(proxy_list),
+                        ),
+                )
+            })
             .when(is_rt_mode, |el| {
                 el.child(
                     v_flex()
@@ -1831,8 +1987,10 @@ pub fn render_oauth_modal(
                             .child(lucide_icon(CatalogIcon::Check, 13., palette.primary_fg))
                             .child(if in_progress {
                                 "验证导入中..."
-                            } else {
+                            } else if egress_enabled {
                                 "经所选出口验证并导入"
+                            } else {
+                                "验证并导入账号"
                             }),
                     ),
                 )
@@ -1985,6 +2143,515 @@ pub fn render_oauth_modal(
             }),
         move |_, cx| {
             let _ = this_dismiss_oauth.update(cx, |w, cx| w.close_oauth_modal(cx));
+        },
+    )
+}
+
+/// 批量导出账号明文凭证弹窗：支持按范围（全部 / 仅健康可用 / 仅当前筛选）与格式（完整 JSON / 精简文本）落盘或复制到剪贴板。
+pub fn render_export_modal(
+    ws: &Workspace,
+    this: &Entity<Workspace>,
+    palette: &Palette,
+) -> AnyElement {
+    let Some(ref m) = ws.export_modal else {
+        return div().into_any_element();
+    };
+    let format = m.format;
+    let scope = m.scope;
+    let only_filtered = m.only_filtered;
+    let has_filters = ws.has_active_account_filters();
+    let filtered_len = ws.filtered_accounts().len();
+    let total_all = ws.export_target_accounts(ExportScope::All, false).len();
+    let total_healthy = ws
+        .export_target_accounts(ExportScope::HealthyOnly, false)
+        .len();
+    let selected_accounts = ws.export_target_accounts(scope, only_filtered);
+    let selected_count = selected_accounts.len();
+
+    let this_close = this.clone();
+    let this_dismiss = this.clone();
+    let this_scope_all = this.clone();
+    let this_scope_ok = this.clone();
+    let this_toggle_flt = this.clone();
+    let this_fmt_json = this.clone();
+    let this_fmt_txt = this.clone();
+    let this_copy = this.clone();
+    let this_save = this.clone();
+
+    let selected_ids_for_save: Option<Vec<String>> = if only_filtered {
+        Some(selected_accounts.iter().map(|a| a.id.clone()).collect())
+    } else {
+        None
+    };
+
+    modal_backdrop(
+        "export-modal-backdrop",
+        v_flex()
+            .id("export-modal-card")
+            .w(px(540.))
+            .max_h(px(620.))
+            .overflow_y_scroll()
+            .p(px(22.))
+            .gap(px(14.))
+            .rounded_2xl()
+            .bg(palette.panel_bg)
+            .border_1()
+            .border_color(palette.border)
+            .shadow(palette.card_shadow(true))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(lucide_icon(
+                                CatalogIcon::Download,
+                                17.,
+                                palette.accent_indigo,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("导出账号凭证"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("exp-close")
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                let _ = this_close.update(cx, |w, cx| w.close_export_modal(cx));
+                            })
+                            .child(lucide_icon(CatalogIcon::X, 16., palette.text_muted)),
+                    ),
+            )
+            // 明文凭证安全提示
+            .child(
+                h_flex()
+                    .w_full()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded_xl()
+                    .bg(palette.warn_tint)
+                    .border_1()
+                    .border_color(palette.status_warn.opacity(0.4))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(lucide_icon(
+                                CatalogIcon::TriangleAlert,
+                                15.,
+                                palette.status_warn,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_primary)
+                            .child("导出内容包含明文 OAuth Refresh Token（可直接登录账号），请妥善保管，切勿上传至公共仓库或截图分享。"),
+                    ),
+            )
+            // 导出范围
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded_xl()
+                    .bg(palette.muted_surface_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("导出范围"),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .id("exp-scope-all")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if scope == ExportScope::All {
+                                        palette.border_strong
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if scope == ExportScope::All {
+                                        palette.indigo_tint
+                                    } else {
+                                        palette.card_solid_bg
+                                    })
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this_scope_all.update(cx, |w, cx| {
+                                            if let Some(ref mut em) = w.export_modal {
+                                                em.scope = ExportScope::All;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if scope == ExportScope::All {
+                                                palette.accent_indigo
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child("全部账号"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_muted)
+                                            .child(format!("{total_all} 个")),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("exp-scope-healthy")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if scope == ExportScope::HealthyOnly {
+                                        palette.border_strong
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if scope == ExportScope::HealthyOnly {
+                                        palette.indigo_tint
+                                    } else {
+                                        palette.card_solid_bg
+                                    })
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this_scope_ok.update(cx, |w, cx| {
+                                            if let Some(ref mut em) = w.export_modal {
+                                                em.scope = ExportScope::HealthyOnly;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if scope == ExportScope::HealthyOnly {
+                                                palette.accent_indigo
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child("仅健康可用"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_muted)
+                                            .child(format!("{total_healthy} 个")),
+                                    ),
+                            ),
+                    )
+                    .when(has_filters, |el| {
+                        el.child(
+                            h_flex()
+                                .id("exp-toggle-filtered")
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded_lg()
+                                .bg(palette.card_solid_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_toggle_flt.update(cx, |w, cx| {
+                                        if let Some(ref mut em) = w.export_modal {
+                                            em.only_filtered = !em.only_filtered;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .child(format!(
+                                            "仅导出当前列表筛选结果（当前匹配 {filtered_len} 个）"
+                                        )),
+                                )
+                                .child(div().flex_shrink_0().child(toggle_switch(only_filtered, palette))),
+                        )
+                    }),
+            )
+            // 导出格式
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded_xl()
+                    .bg(palette.muted_surface_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("导出格式"),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .items_stretch()
+                            .child(
+                                v_flex()
+                                    .id("exp-fmt-json")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .p(px(10.))
+                                    .gap(px(4.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if format == ExportFormat::Json {
+                                        palette.border_strong
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if format == ExportFormat::Json {
+                                        palette.indigo_tint
+                                    } else {
+                                        palette.card_solid_bg
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this_fmt_json.update(cx, |w, cx| {
+                                            if let Some(ref mut em) = w.export_modal {
+                                                em.format = ExportFormat::Json;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if format == ExportFormat::Json {
+                                                palette.accent_indigo
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .child("完整 JSON（推荐）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_muted)
+                                            .child("含 Token、设备指纹与备注，支持与本工具 / Antigravity Tools / Cockpit 互通重导"),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("exp-fmt-text")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .p(px(10.))
+                                    .gap(px(4.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if format == ExportFormat::RefreshTokenText {
+                                        palette.border_strong
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if format == ExportFormat::RefreshTokenText {
+                                        palette.indigo_tint
+                                    } else {
+                                        palette.card_solid_bg
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this_fmt_txt.update(cx, |w, cx| {
+                                            if let Some(ref mut em) = w.export_modal {
+                                                em.format = ExportFormat::RefreshTokenText;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(
+                                                if format == ExportFormat::RefreshTokenText {
+                                                    palette.accent_indigo
+                                                } else {
+                                                    palette.text_primary
+                                                },
+                                            )
+                                            .child("精简文本 (.txt)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_muted)
+                                            .child("每行 email----refresh_token，适合轻量备份或批量粘贴迁入其他工具"),
+                                    ),
+                            ),
+                    ),
+            )
+            // 底部统计与双操作按钮
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected_count > 0 {
+                                palette.text_secondary
+                            } else {
+                                palette.status_warn
+                            })
+                            .child(if selected_count > 0 {
+                                format!("将导出 {selected_count} 个有效账号凭证")
+                            } else {
+                                "当前条件下无有效可导出账号".to_string()
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .id("exp-copy-clipboard")
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .px(px(12.))
+                                    .py(px(7.5))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.card_solid_bg)
+                                    .when(selected_count > 0, |el| {
+                                        el.cursor_pointer().hover(|s| s.bg(palette.subtle_bg))
+                                    })
+                                    .opacity(if selected_count > 0 { 1.0 } else { 0.45 })
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .on_click(move |_, _, cx| {
+                                        if selected_count == 0 {
+                                            return;
+                                        }
+                                        let list = selected_accounts.clone();
+                                        let _ = this_copy.update(cx, |w, cx| {
+                                            w.copy_accounts_export_to_clipboard(&list, format, cx);
+                                        });
+                                    })
+                                    .child(lucide_icon(
+                                        CatalogIcon::Copy,
+                                        12.5,
+                                        palette.text_secondary,
+                                    ))
+                                    .child("复制到剪贴板"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("exp-save-file")
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .px(px(14.))
+                                    .py(px(7.5))
+                                    .rounded_lg()
+                                    .bg(palette.primary_bg)
+                                    .shadow(palette.button_shadow())
+                                    .when(selected_count > 0, |el| el.cursor_pointer())
+                                    .opacity(if selected_count > 0 { 1.0 } else { 0.45 })
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary_fg)
+                                    .on_click(move |_, _, cx| {
+                                        if selected_count == 0 {
+                                            return;
+                                        }
+                                        let ids = selected_ids_for_save.clone();
+                                        let _ = this_save.update(cx, |w, cx| {
+                                            w.export_modal = None;
+                                            w.send_cmd(BackendCmd::ExportAccountsToFile {
+                                                account_ids: ids,
+                                                format,
+                                                scope,
+                                            });
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(lucide_icon(
+                                        CatalogIcon::Download,
+                                        12.5,
+                                        palette.primary_fg,
+                                    ))
+                                    .child("保存为文件…"),
+                            ),
+                    ),
+            ),
+        move |_, cx| {
+            let _ = this_dismiss.update(cx, |w, cx| w.close_export_modal(cx));
         },
     )
 }
