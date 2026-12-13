@@ -233,6 +233,8 @@ pub fn render(
         )
         .child(
             h_flex()
+                .flex_wrap()
+                .justify_end()
                 .items_center()
                 .gap(px(8.))
                 .child(
