@@ -9,6 +9,7 @@ use crate::bridge::split::{
     builtin_google_core_domains, builtin_local_direct_domains, is_core_protected_domain,
     normalize_custom_domain, parse_domain_list,
 };
+use crate::core::models::{AppSettings, MIHOMO_HOP_PORT};
 use crate::daemon::BackendCmd;
 use crate::ui::assets::{CatalogIcon, lucide_icon};
 use crate::ui::palette::Palette;
@@ -21,6 +22,18 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
     let is_split = !policy.is_global();
     let hop_addr = ws.settings.default_local_hop.trim().to_string();
     let has_hop = !hop_addr.is_empty();
+    let using_mihomo_hop = ws.settings.is_using_mihomo_hop();
+    let hop_display = if using_mihomo_hop {
+        match ws.mihomo.hop_node_name.as_deref() {
+            Some(n) => format!("内置 Mihomo :{MIHOMO_HOP_PORT} · {n}"),
+            None => format!("内置 Mihomo :{MIHOMO_HOP_PORT}"),
+        }
+    } else {
+        hop_addr.clone()
+    };
+    let hop_offline = has_hop
+        && !ws.hop_status.online
+        && !(using_mihomo_hop && ws.mihomo.hop_active);
     let fallback_is_direct = ws
         .settings
         .ide_split_fallback
@@ -611,7 +624,7 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                 .truncate()
                                 .child(if !egress_enabled {
                                     if has_hop {
-                                        format!("已关闭 · 流量转 {hop_addr}")
+                                        format!("已关闭 · 流量转 {hop_display}")
                                     } else {
                                         "已关闭 · 回落本机直连".to_string()
                                     }
@@ -859,7 +872,7 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(if has_hop {
-                                    hop_addr.clone()
+                                    hop_display.clone()
                                 } else {
                                     "未配置本机跳板".to_string()
                                 }),
@@ -1189,10 +1202,123 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
         None
     };
 
+    let hop_offline_banner = if hop_offline {
+        let this_fix_direct = this.clone();
+        let this_fix_mihomo = this.clone();
+        let has_mihomo_hop = ws.settings.has_mihomo_hop();
+        Some(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .px(px(14.))
+                .py(px(10.))
+                .rounded_2xl()
+                .bg(palette.err_tint)
+                .border_1()
+                .border_color(palette.status_err.opacity(0.45))
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(240.))
+                        .items_center()
+                        .gap(px(9.))
+                        .child(status_dot(palette.status_err, true, 7.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.status_err)
+                                        .child(format!(
+                                            "当前前置代理 {hop_display} 已离线（若已关闭本机 Clash，分流与旧手动节点将断网）"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .child("点击右侧可一键切为「本机直连」或「内置 Mihomo 前置」，并自动清理旧手动节点残留跳板，避免反重力反复重连。"),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .id("routing-fix-direct")
+                                .px(px(10.))
+                                .py(px(5.5))
+                                .rounded_lg()
+                                .bg(palette.card_solid_bg)
+                                .border_1()
+                                .border_color(palette.border_strong)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_fix_direct.update(cx, |w, _| {
+                                        w.send_cmd(BackendCmd::SwitchLocalHopMode {
+                                            addr: String::new(),
+                                            sync_manual_nodes: true,
+                                        });
+                                    });
+                                })
+                                .child("一键切本机直连"),
+                        )
+                        .child(
+                            div()
+                                .id("routing-fix-mihomo")
+                                .px(px(10.))
+                                .py(px(5.5))
+                                .rounded_lg()
+                                .bg(palette.primary_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.primary_fg)
+                                .on_click(move |_, window, cx| {
+                                    let _ = this_fix_mihomo.update(cx, |w, cx| {
+                                        if w.settings.has_mihomo_hop() {
+                                            w.send_cmd(BackendCmd::SwitchLocalHopMode {
+                                                addr: AppSettings::mihomo_hop_addr(),
+                                                sync_manual_nodes: true,
+                                            });
+                                        } else {
+                                            w.switch_tab(NavTab::Mihomo, window, cx);
+                                        }
+                                    });
+                                })
+                                .child(if has_mihomo_hop {
+                                    "切内置 Mihomo"
+                                } else {
+                                    "去设内置前置"
+                                }),
+                        ),
+                ),
+        )
+    } else {
+        None
+    };
+
     v_flex()
         .size_full()
         .min_h_0()
         .gap(px(12.))
+        .when_some(hop_offline_banner, |el, b| el.child(b))
         .when_some(egress_off_banner, |el, b| el.child(b))
         .child(control_card)
         .child(columns)

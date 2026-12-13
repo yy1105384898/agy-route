@@ -250,9 +250,33 @@ pub async fn spawn_bridge_listener(
     node: ProxyNode,
 ) -> Result<(watch::Sender<bool>, Arc<BridgeStats>, u16)> {
     let bind_addr = format!("127.0.0.1:{}", node.local_port);
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .map_err(|e| anyhow!("绑定本地桥接端口 {bind_addr} 失败: {e}"))?;
+    // 重建同端口桥接（如切换前置跳板）时，Windows 上旧 listener 释放端口可能延迟数毫秒，短重试规避 AddrInUse 竞态
+    let mut last_err = None;
+    let mut listener_opt = None;
+    for attempt in 0..15 {
+        match TcpListener::bind(&bind_addr).await {
+            Ok(l) => {
+                listener_opt = Some(l);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 14 => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let listener = listener_opt.ok_or_else(|| {
+        anyhow!(
+            "绑定本地桥接端口 {bind_addr} 失败: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "未知错误".into())
+        )
+    })?;
     let actual_port = listener.local_addr()?.port();
 
     let (stop_tx, mut stop_rx) = watch::channel(false);

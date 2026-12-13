@@ -53,6 +53,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for agy-route"; Gro
 [Files]
 Source: "..\target\release\agy-route.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\agy-route-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\mihomo.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -74,8 +75,11 @@ var
 begin
   // agy-route hides to system tray on WM_CLOSE, so explicitly stop any running tray instance
   // before overwriting files or uninstalling to prevent stale single-instance windows from staying alive.
+  // Managed mihomo.exe is bound to a Windows KILL_ON_JOB_CLOSE Job Object and exits automatically
+  // when agy-route.exe terminates (never taskkill mihomo.exe globally to avoid touching external proxy apps).
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agy-route.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM agy-route-cli.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

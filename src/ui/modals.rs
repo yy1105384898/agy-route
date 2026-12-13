@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::core::exporter::{ExportFormat, ExportScope};
-use crate::core::models::BridgeMode;
+use crate::core::models::{BridgeMode, MIHOMO_DIALER_DIRECT_SENTINEL};
 use crate::daemon::BackendCmd;
 use crate::ui::assets::{CatalogIcon, lucide_icon};
 use crate::ui::palette::Palette;
@@ -195,19 +195,53 @@ pub fn render_account_manage_modal(
                             .flex_1()
                             .gap(px(1.))
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(format!("{cc}{} (:{})", p.name, p.effective_port())),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .child(format!(
+                                                "{cc}{} (:{})",
+                                                p.name,
+                                                p.effective_port()
+                                            )),
+                                    )
+                                    .when(p.is_mihomo(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded_md()
+                                                .bg(palette.indigo_tint)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.accent_indigo)
+                                                .child("Mihomo"),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(palette.text_faint)
                                     .truncate()
-                                    .child(format!("{} · {ip} · {bind_tag}", p.bridge_mode.label())),
+                                    .child(format!(
+                                        "{} · {ip} · {bind_tag}",
+                                        if p.is_mihomo() {
+                                            "Mihomo 订阅"
+                                        } else {
+                                            p.bridge_mode.label()
+                                        }
+                                    )),
                             ),
                     )
                     .child(
@@ -1595,6 +1629,7 @@ pub fn render_oauth_modal(
                             ))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
@@ -1605,7 +1640,23 @@ pub fn render_oauth_modal(
                                         p.effective_port(),
                                         p.last_egress_ip.as_deref().unwrap_or("待实测 IP")
                                     )),
-                            ),
+                            )
+                            .when(p.is_mihomo(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_md()
+                                        .bg(palette.indigo_tint)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.accent_indigo)
+                                        .child("Mihomo"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -5505,6 +5556,530 @@ pub fn render_onboarding_modal(
 
     modal_backdrop("onboarding-modal-backdrop", card, move |_, cx| {
         let _ = this_dismiss.update(cx, |w, cx| w.close_onboarding_modal(true, cx));
+    })
+}
+
+/// 添加内嵌 Mihomo 订阅 / 导入 YAML 或多协议分享链接弹窗。
+pub fn render_mihomo_sub_modal(
+    ws: &Workspace,
+    this: &Entity<Workspace>,
+    palette: &Palette,
+) -> AnyElement {
+    let Some(ref m) = ws.mihomo_sub_modal else {
+        return div().into_any_element();
+    };
+    let this_close = this.clone();
+    let this_cancel = this.clone();
+    let this_dismiss = this.clone();
+    let this_submit = this.clone();
+
+    let card = v_flex()
+        .id("mihomo-sub-modal-card")
+        .w(px(560.))
+        .max_h(px(620.))
+        .overflow_y_scroll()
+        .p(px(22.))
+        .gap(px(13.))
+        .rounded_2xl()
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border)
+        .shadow(palette.card_shadow(true))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(lucide_icon(
+                            CatalogIcon::Waypoints,
+                            17.,
+                            palette.accent_indigo,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("添加 Mihomo 订阅 / 导入节点"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mihomo-sub-close")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ = this_close.update(cx, |w, cx| w.close_mihomo_sub_modal(cx));
+                        })
+                        .child(lucide_icon(CatalogIcon::X, 16., palette.text_muted)),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .p(px(10.))
+                .gap(px(8.))
+                .rounded_xl()
+                .bg(palette.subtle_bg)
+                .border_1()
+                .border_color(palette.border)
+                .items_center()
+                .child(div().flex_shrink_0().child(lucide_icon(
+                    CatalogIcon::ShieldCheck,
+                    15.,
+                    palette.status_ok,
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_secondary)
+                        .child("订阅链接与节点配置均经本机 DPAPI 加密落盘；拉取时自动复用当前前置代理并在失败时回退直连，绝不改动本机 Clash Verge 或系统代理。"),
+                ),
+        )
+        .child(field_row(
+            "订阅名称（可选）",
+            Input::new(&m.name_input),
+            palette,
+        ))
+        .child(field_row(
+            "方式 1：远程订阅链接（Clash YAML / Base64 均可）",
+            Input::new(&m.url_input),
+            palette,
+        ))
+        .child(field_row(
+            "方式 2：或直接粘贴 YAML 配置 / 多行分享链接（vless / vmess / trojan / ss / hy2 / tuic / socks5）",
+            Input::new(&m.raw_input),
+            palette,
+        ))
+        .when_some(m.error.clone(), |el, err| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded_lg()
+                    .bg(palette.err_tint)
+                    .text_size(px(11.5))
+                    .text_color(palette.status_err)
+                    .child(err),
+            )
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_end()
+                .items_center()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(
+                    div()
+                        .id("mihomo-sub-cancel")
+                        .flex_shrink_0()
+                        .px(px(14.))
+                        .py(px(8.))
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.card_solid_bg)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.subtle_bg))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .on_click(move |_, _, cx| {
+                            let _ = this_cancel.update(cx, |w, cx| w.close_mihomo_sub_modal(cx));
+                        })
+                        .child("取消"),
+                )
+                .child(
+                    h_flex()
+                        .id("mihomo-sub-submit")
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(16.))
+                        .py(px(8.))
+                        .rounded_xl()
+                        .bg(palette.primary_bg)
+                        .cursor_pointer()
+                        .shadow(palette.button_shadow())
+                        .hover(|s| s.opacity(0.92))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.primary_fg)
+                        .on_click(move |_, _, cx| {
+                            let _ = this_submit.update(cx, |w, cx| w.submit_mihomo_sub_modal(cx));
+                        })
+                        .child(lucide_icon(CatalogIcon::Check, 13., palette.primary_fg))
+                        .child("解析并导入"),
+                ),
+        );
+
+    modal_backdrop("mihomo-sub-modal-backdrop", card, move |_, cx| {
+        let _ = this_dismiss.update(cx, |w, cx| w.close_mihomo_sub_modal(cx));
+    })
+}
+
+/// 为 Mihomo 订阅内指定节点选择链式前置中转（`dialer-proxy`）弹窗。
+pub fn render_mihomo_dialer_modal(
+    ws: &Workspace,
+    this: &Entity<Workspace>,
+    palette: &Palette,
+) -> AnyElement {
+    let Some(ref m) = ws.mihomo_dialer_modal else {
+        return div().into_any_element();
+    };
+    let Some(sub) = ws.mihomo.subscriptions.iter().find(|s| s.id == m.sub_id) else {
+        return div().into_any_element();
+    };
+    let current_node = sub.nodes.iter().find(|n| n.name == m.node_name);
+    let current_override = current_node.and_then(|n| n.override_dialer.clone());
+    let raw_dialer = current_node.and_then(|n| n.source_dialer.clone());
+    let effective_dialer = current_node.and_then(|n| n.effective_dialer.clone());
+
+    let q = m.search_query.trim();
+    let candidates: Vec<_> = sub
+        .nodes
+        .iter()
+        .filter(|n| n.name != m.node_name)
+        .filter(|n| {
+            if q.is_empty() {
+                return true;
+            }
+            n.name.to_ascii_lowercase().contains(q)
+                || n.protocol.to_ascii_lowercase().contains(q)
+                || n.server_masked.to_ascii_lowercase().contains(q)
+        })
+        .take(150)
+        .collect();
+
+    let sub_id_def = m.sub_id.clone();
+    let node_name_def = m.node_name.clone();
+    let sub_id_dir = m.sub_id.clone();
+    let node_name_dir = m.node_name.clone();
+
+    let this_close = this.clone();
+    let this_dismiss = this.clone();
+    let this_default = this.clone();
+    let this_direct = this.clone();
+
+    let is_default_active = current_override.is_none();
+    let is_direct_active = current_override.as_deref() == Some(MIHOMO_DIALER_DIRECT_SENTINEL);
+
+    let mut list_box = v_flex()
+        .id("mihomo-dialer-list")
+        .w_full()
+        .min_w_0()
+        .max_h(px(300.))
+        .overflow_y_scroll()
+        .gap(px(5.))
+        .pr(px(4.));
+
+    if candidates.is_empty() {
+        list_box = list_box.child(
+            div()
+                .w_full()
+                .py(px(20.))
+                .text_center()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child("没有匹配的其他同订阅节点"),
+        );
+    } else {
+        for (idx, cand) in candidates.iter().enumerate() {
+            let selected = current_override.as_deref() == Some(cand.name.as_str());
+            let sid = m.sub_id.clone();
+            let target_node = m.node_name.clone();
+            let chosen_dialer = cand.name.clone();
+            let this_pick = this.clone();
+            let delay_str = cand
+                .delay_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "--".into());
+
+            list_box = list_box.child(
+                h_flex()
+                    .id(SharedString::from(format!("mihomo-dialer-cand-{idx}")))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .gap(px(8.))
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        palette.blue_tint
+                    } else {
+                        palette.card_solid_bg
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    })
+                    .hover(|s| s.bg(palette.subtle_bg))
+                    .items_center()
+                    .justify_between()
+                    .on_click(move |_, _, cx| {
+                        let s = sid.clone();
+                        let n = target_node.clone();
+                        let d = chosen_dialer.clone();
+                        let _ = this_pick.update(cx, |w, cx| {
+                            w.apply_mihomo_dialer_override(s, n, Some(d), cx);
+                        });
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(cand.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(palette.text_faint)
+                                    .child(format!(
+                                        "{} · {} · 延迟 {delay_str}",
+                                        cand.protocol.to_ascii_uppercase(),
+                                        cand.server_masked
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(if selected {
+                                palette.primary_bg
+                            } else {
+                                palette.subtle_bg
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected {
+                                palette.primary_fg
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if selected { "已选前置" } else { "选为前置" }),
+                    ),
+            );
+        }
+    }
+
+    let current_desc = match effective_dialer {
+        Some(d) => format!("当前生效：经「{d}」链式中转"),
+        None => "当前生效：直连该落地节点（无链式前置）".into(),
+    };
+
+    let card = v_flex()
+        .id("mihomo-dialer-modal-card")
+        .w(px(540.))
+        .max_h(px(620.))
+        .overflow_y_scroll()
+        .p(px(22.))
+        .gap(px(12.))
+        .rounded_2xl()
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border)
+        .shadow(palette.card_shadow(true))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_shrink_0().child(lucide_icon(
+                            CatalogIcon::SlidersHorizontal,
+                            16.,
+                            palette.accent_indigo,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child(format!("链式前置中转 · {}", m.node_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mihomo-dialer-close")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ = this_close.update(cx, |w, cx| w.close_mihomo_dialer_modal(cx));
+                        })
+                        .child(lucide_icon(CatalogIcon::X, 16., palette.text_muted)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded_xl()
+                .bg(palette.subtle_bg)
+                .border_1()
+                .border_color(palette.border)
+                .text_size(px(11.5))
+                .text_color(palette.text_secondary)
+                .child(format!(
+                    "{current_desc}（对应 Mihomo dialer-proxy，自动防环路死锁；修改后立即热重载生效）"
+                )),
+        )
+        // 快捷模式：恢复订阅默认 / 强制直连
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    v_flex()
+                        .id("mihomo-dialer-opt-default")
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(10.))
+                        .gap(px(2.))
+                        .rounded_xl()
+                        .cursor_pointer()
+                        .bg(if is_default_active {
+                            palette.card_solid_bg
+                        } else {
+                            palette.muted_surface_bg
+                        })
+                        .border_1()
+                        .border_color(if is_default_active {
+                            palette.border_strong
+                        } else {
+                            palette.border
+                        })
+                        .hover(|s| s.bg(palette.card_solid_bg))
+                        .on_click(move |_, _, cx| {
+                            let s = sub_id_def.clone();
+                            let n = node_name_def.clone();
+                            let _ = this_default.update(cx, |w, cx| {
+                                w.apply_mihomo_dialer_override(s, n, None, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("恢复订阅默认"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child(match raw_dialer {
+                                    Some(r) => format!("沿用原配置: {r}"),
+                                    None => "原配置无前置（直连）".into(),
+                                }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("mihomo-dialer-opt-direct")
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(10.))
+                        .gap(px(2.))
+                        .rounded_xl()
+                        .cursor_pointer()
+                        .bg(if is_direct_active {
+                            palette.card_solid_bg
+                        } else {
+                            palette.muted_surface_bg
+                        })
+                        .border_1()
+                        .border_color(if is_direct_active {
+                            palette.border_strong
+                        } else {
+                            palette.border
+                        })
+                        .hover(|s| s.bg(palette.card_solid_bg))
+                        .on_click(move |_, _, cx| {
+                            let s = sub_id_dir.clone();
+                            let n = node_name_dir.clone();
+                            let _ = this_direct.update(cx, |w, cx| {
+                                w.apply_mihomo_dialer_override(
+                                    s,
+                                    n,
+                                    Some(MIHOMO_DIALER_DIRECT_SENTINEL.into()),
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("强制直连落地"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child("忽略订阅自带 dialer-proxy"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .child(Input::new(&m.search_input)),
+        )
+        .child(list_box);
+
+    modal_backdrop("mihomo-dialer-modal-backdrop", card, move |_, cx| {
+        let _ = this_dismiss.update(cx, |w, cx| w.close_mihomo_dialer_modal(cx));
     })
 }
 

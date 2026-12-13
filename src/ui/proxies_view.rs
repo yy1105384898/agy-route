@@ -1179,6 +1179,22 @@ fn render_bridge_card(
                                 })
                                 .child(format!(":{eff_port}")),
                         )
+                        .when(p.is_mihomo(), |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded_md()
+                                    .bg(palette.indigo_tint)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent_indigo)
+                                    .child("Mihomo"),
+                            )
+                        })
                         .when(hk_bad, |el| {
                             el.child(
                                 div()

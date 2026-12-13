@@ -27,7 +27,7 @@ use crate::core::mcp_config::McpConfigStatus;
 use crate::core::models::{
     AccountRecord, AcpLiveSessionSnapshot, AcpSelfTestReport, AppSettings, BRIDGE_PORT_MAX,
     BRIDGE_PORT_MIN, BridgeMode, BrowserRegistrySummary, CamoufoxStatus, CliShimStatus, HopStatus,
-    ProxyNode, SwitchEvent, SwitchTarget,
+    MihomoStatusSnapshot, ProxyNode, SwitchEvent, SwitchTarget,
 };
 use crate::core::privacy;
 use crate::core::process::{IdeRuntimeStatus, open_url_in_browser};
@@ -41,7 +41,7 @@ use crate::ui::widgets::{
 };
 use crate::ui::{
     accounts_view, acp_view, dashboard_view, events_settings_view, gemini_bridge_view,
-    ide_enhance_view, mcp_view, modals, proxies_view, routing_view, theme,
+    ide_enhance_view, mcp_view, mihomo_view, modals, proxies_view, routing_view, theme,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,7 @@ pub enum NavTab {
     Dashboard,
     Accounts,
     Proxies,
+    Mihomo,
     Routing,
     Mcp,
     Acp,
@@ -271,6 +272,23 @@ pub struct ExportModalState {
     pub only_filtered: bool,
 }
 
+/// 添加 Mihomo 订阅 / 导入配置弹窗状态。
+pub struct MihomoSubModalState {
+    pub name_input: Entity<InputState>,
+    pub url_input: Entity<InputState>,
+    pub raw_input: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+/// 为 Mihomo 订阅内指定节点选择链式前置中转（`dialer-proxy`）弹窗状态。
+pub struct MihomoDialerModalState {
+    pub sub_id: String,
+    pub node_name: String,
+    pub search_input: Entity<InputState>,
+    pub search_query: String,
+    pub _search_sub: Subscription,
+}
+
 pub struct AccountManageModalState {
     pub account_id: String,
     pub notes_input: Entity<InputState>,
@@ -363,6 +381,11 @@ pub struct Workspace {
     pub onboarding_hop_input: Entity<InputState>,
     pub gb_pairing_code_input: Entity<InputState>,
     pub gb_workspace_path_input: Entity<InputState>,
+    pub mihomo_search_input: Entity<InputState>,
+    pub mihomo_search_query: String,
+    pub mihomo_selected_sub_id: Option<String>,
+    pub mihomo_only_enabled: bool,
+    pub mihomo_logs_expanded: bool,
 
     pub accounts: Vec<AccountRecord>,
     pub proxies: Vec<ProxyNode>,
@@ -387,6 +410,7 @@ pub struct Workspace {
     pub browser_registry: BrowserRegistrySummary,
     pub camoufox: CamoufoxStatus,
     pub gemini_bridge: GeminiBridgeSnapshot,
+    pub mihomo: MihomoStatusSnapshot,
     pub running_browser_profiles: HashSet<String>,
     pub existing_browser_profiles: HashSet<String>,
     pub camoufox_install: Option<CamoufoxInstallProgress>,
@@ -411,6 +435,8 @@ pub struct Workspace {
     pub oauth_modal: Option<OAuthModalState>,
     pub import_modal: Option<ImportModalState>,
     pub export_modal: Option<ExportModalState>,
+    pub mihomo_sub_modal: Option<MihomoSubModalState>,
+    pub mihomo_dialer_modal: Option<MihomoDialerModalState>,
     pub proxy_modal: Option<ProxyModalState>,
     pub settings_form: SettingsFormState,
     pub toast: Option<Toast>,
@@ -461,6 +487,17 @@ impl Workspace {
             InputState::new(window, cx)
                 .placeholder("输入允许 Gemini 受控读写的本地目录（如 ~/Code/my-demo），或点击右上角选择文件夹")
         });
+        let mihomo_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索订阅节点（名称 / 地区 / 协议 / 服务器 / 前置）")
+        });
+        let sub_mihomo_search =
+            cx.subscribe(&mihomo_search_input, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.mihomo_search_query = state.read(cx).value().trim().to_ascii_lowercase();
+                    cx.notify();
+                }
+            });
         let sub_onboarding_hop =
             cx.subscribe(&onboarding_hop_input, |this, state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -502,6 +539,11 @@ impl Workspace {
             onboarding_hop_input,
             gb_pairing_code_input,
             gb_workspace_path_input,
+            mihomo_search_input,
+            mihomo_search_query: String::new(),
+            mihomo_selected_sub_id: None,
+            mihomo_only_enabled: false,
+            mihomo_logs_expanded: false,
             accounts: Vec::new(),
             proxies: Vec::new(),
             bridges: Vec::new(),
@@ -533,6 +575,7 @@ impl Workspace {
             browser_registry: BrowserRegistrySummary::default(),
             camoufox: CamoufoxStatus::default(),
             gemini_bridge: GeminiBridgeSnapshot::default(),
+            mihomo: MihomoStatusSnapshot::default(),
             running_browser_profiles: HashSet::new(),
             existing_browser_profiles: HashSet::new(),
             camoufox_install: None,
@@ -555,6 +598,8 @@ impl Workspace {
             oauth_modal: None,
             import_modal: None,
             export_modal: None,
+            mihomo_sub_modal: None,
+            mihomo_dialer_modal: None,
             proxy_modal: None,
             settings_form,
             toast: None,
@@ -565,7 +610,7 @@ impl Workspace {
             confirm_action: None,
             settings_form_initialized: false,
             focus_handle: cx.focus_handle(),
-            _subs: vec![sub_search, sub_rule, sub_onboarding_hop],
+            _subs: vec![sub_search, sub_rule, sub_onboarding_hop, sub_mihomo_search],
         };
 
         if let Some(handle) = backend {
@@ -781,6 +826,7 @@ impl Workspace {
                 running_browser_profiles,
                 acp_live_sessions,
                 gemini_bridge,
+                mihomo,
             } => {
                 self.bridges = bridges;
                 self.ide_router = ide_router;
@@ -791,6 +837,8 @@ impl Workspace {
                 self.running_browser_profiles = running_browser_profiles;
                 self.acp_live_sessions = acp_live_sessions;
                 self.gemini_bridge = gemini_bridge;
+                self.mihomo = mihomo;
+                self.sync_selected_mihomo_sub();
             }
             BackendEvent::AcpSelfTestDone(report) => {
                 self.acp_self_testing = false;
@@ -954,6 +1002,8 @@ impl Workspace {
         self.browser_registry = snap.browser_registry;
         self.camoufox = snap.camoufox;
         self.gemini_bridge = snap.gemini_bridge;
+        self.mihomo = snap.mihomo;
+        self.sync_selected_mihomo_sub();
         self.running_browser_profiles = snap.running_browser_profiles;
         self.existing_browser_profiles = self
             .accounts
@@ -1209,6 +1259,13 @@ impl Workspace {
 
     /// 代理出口关闭时实际使用的出站目标展示文本（前置代理或本机直连）。
     pub fn egress_fallback_label(&self) -> String {
+        if self.settings.is_using_mihomo_hop() && self.settings.has_mihomo_hop() {
+            return format!(
+                "内置 Mihomo 前置 :{} ({})",
+                crate::core::models::MIHOMO_HOP_PORT,
+                self.settings.mihomo_hop_node_name
+            );
+        }
         ProxyTarget::from_hop_setting(&self.settings.default_local_hop).display_label()
     }
 
@@ -1953,7 +2010,7 @@ impl Workspace {
         if !matches!(tab, NavTab::Events | NavTab::Settings) {
             self.last_main_tab = tab;
         }
-        if matches!(tab, NavTab::Proxies | NavTab::Routing) {
+        if matches!(tab, NavTab::Proxies | NavTab::Mihomo | NavTab::Routing) {
             self.last_network_tab = tab;
         }
         if matches!(tab, NavTab::IdeEnhance | NavTab::Cli) {
@@ -2010,6 +2067,16 @@ impl Workspace {
             cx.notify();
             return true;
         }
+        if self.mihomo_dialer_modal.is_some() {
+            self.mihomo_dialer_modal = None;
+            cx.notify();
+            return true;
+        }
+        if self.mihomo_sub_modal.is_some() {
+            self.mihomo_sub_modal = None;
+            cx.notify();
+            return true;
+        }
         if self.proxy_modal.is_some() {
             self.proxy_modal = None;
             cx.notify();
@@ -2036,6 +2103,125 @@ impl Workspace {
             return true;
         }
         false
+    }
+
+    fn sync_selected_mihomo_sub(&mut self) {
+        let keep = self
+            .mihomo_selected_sub_id
+            .as_deref()
+            .is_some_and(|sid| self.mihomo.subscriptions.iter().any(|s| s.id == sid));
+        if !keep {
+            self.mihomo_selected_sub_id =
+                self.mihomo.subscriptions.first().map(|s| s.id.clone());
+        }
+        if let Some(ref dm) = self.mihomo_dialer_modal {
+            if !self
+                .mihomo
+                .subscriptions
+                .iter()
+                .any(|s| s.id == dm.sub_id)
+            {
+                self.mihomo_dialer_modal = None;
+            }
+        }
+    }
+
+    pub fn open_mihomo_sub_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选，如：主力机场 / 家宽落地（留空自动识别）")
+        });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://... 支持 Clash/Mihomo YAML 或 Base64 订阅链接")
+        });
+        let raw_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "或直接粘贴 YAML 配置 / 多行 vless:// vmess:// trojan:// ss:// hy2:// tuic:// 链接",
+            )
+        });
+        self.mihomo_sub_modal = Some(MihomoSubModalState {
+            name_input,
+            url_input,
+            raw_input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_mihomo_sub_modal(&mut self, cx: &mut Context<Self>) {
+        self.mihomo_sub_modal = None;
+        cx.notify();
+    }
+
+    pub fn submit_mihomo_sub_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(ref mut modal) = self.mihomo_sub_modal else {
+            return;
+        };
+        let name = modal.name_input.read(cx).value().trim().to_string();
+        let url = modal.url_input.read(cx).value().trim().to_string();
+        let raw_content = modal.raw_input.read(cx).value().trim().to_string();
+        if url.is_empty() && raw_content.is_empty() {
+            modal.error = Some("请至少填写远程订阅链接，或在下方粘贴 YAML / 代理分享链接".into());
+            cx.notify();
+            return;
+        }
+        self.mihomo_sub_modal = None;
+        self.send_cmd(BackendCmd::AddMihomoSubscription {
+            name,
+            url,
+            raw_content,
+        });
+        cx.notify();
+    }
+
+    pub fn open_mihomo_dialer_modal(
+        &mut self,
+        sub_id: String,
+        node_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索同订阅内的前置中转节点（名称 / 协议）")
+        });
+        let _search_sub =
+            cx.subscribe(&search_input, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ref mut dm) = this.mihomo_dialer_modal {
+                        dm.search_query = state.read(cx).value().trim().to_ascii_lowercase();
+                        cx.notify();
+                    }
+                }
+            });
+        self.mihomo_dialer_modal = Some(MihomoDialerModalState {
+            sub_id,
+            node_name,
+            search_input,
+            search_query: String::new(),
+            _search_sub,
+        });
+        cx.notify();
+    }
+
+    pub fn close_mihomo_dialer_modal(&mut self, cx: &mut Context<Self>) {
+        self.mihomo_dialer_modal = None;
+        cx.notify();
+    }
+
+    pub fn apply_mihomo_dialer_override(
+        &mut self,
+        sub_id: String,
+        node_name: String,
+        dialer: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mihomo_dialer_modal = None;
+        self.send_cmd(BackendCmd::SetMihomoNodeDialer {
+            sub_id,
+            node_name,
+            dialer,
+        });
+        cx.notify();
     }
 
     pub fn open_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2627,7 +2813,7 @@ impl Workspace {
         let this_theme = this.clone();
         let privacy_masked = self.is_privacy_masked();
 
-        let in_network = matches!(self.tab, NavTab::Proxies | NavTab::Routing);
+        let in_network = matches!(self.tab, NavTab::Proxies | NavTab::Mihomo | NavTab::Routing);
         let in_client = matches!(self.tab, NavTab::IdeEnhance | NavTab::Cli);
         let in_protocols = matches!(self.tab, NavTab::Acp | NavTab::Mcp | NavTab::GeminiBridge);
         let in_settings = self.tab == NavTab::Settings;
@@ -2916,11 +3102,17 @@ impl Render for Workspace {
         let network_header_bar = || {
             let hop_raw = self.settings.default_local_hop.trim().to_string();
             let hop_direct = hop_raw.is_empty();
-            let hop_ok = hop_direct || self.hop_status.online;
+            let using_mihomo_hop = self.settings.is_using_mihomo_hop();
+            let has_mihomo_hop = self.settings.has_mihomo_hop();
+            let mihomo_hop_addr = AppSettings::mihomo_hop_addr();
+            let hop_ok = hop_direct
+                || self.hop_status.online
+                || (using_mihomo_hop && self.mihomo.hop_active);
 
             let egress_enabled = self.settings.proxy_egress_enabled;
             let this_egress_toggle = this.clone();
             let this_hop_direct = this.clone();
+            let this_hop_mihomo = this.clone();
             let this_hop_recheck = this.clone();
             let this_hop_cfg = this.clone();
 
@@ -2949,19 +3141,70 @@ impl Render for Workspace {
                         palette.text_muted
                     })
                     .on_click(move |_, _, cx| {
-                        let _ = this_hop_direct.update(cx, |w, cx| {
-                            if !w.settings.default_local_hop.trim().is_empty() {
-                                w.settings.default_local_hop.clear();
-                                w.send_cmd(BackendCmd::SaveSettings(w.settings.clone()));
-                                w.set_toast(ToastKind::Ok, "前置跳板已切为直连");
-                                cx.notify();
-                            }
+                        let _ = this_hop_direct.update(cx, |w, _| {
+                            w.send_cmd(BackendCmd::SwitchLocalHopMode {
+                                addr: String::new(),
+                                sync_manual_nodes: true,
+                            });
                         });
                     })
                     .child("直连"),
             );
 
-            for (idx, cand) in self.detected_local_hops.iter().take(3).enumerate() {
+            hop_quick_pills = hop_quick_pills.child(
+                div()
+                    .id("net-hop-mihomo")
+                    .px(px(7.))
+                    .py(px(2.5))
+                    .rounded_md()
+                    .bg(if using_mihomo_hop {
+                        palette.ok_tint
+                    } else {
+                        palette.subtle_bg
+                    })
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(if using_mihomo_hop {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if using_mihomo_hop {
+                        palette.status_ok
+                    } else {
+                        palette.text_muted
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = this_hop_mihomo.update(cx, |w, cx| {
+                            if w.settings.has_mihomo_hop() {
+                                w.send_cmd(BackendCmd::SwitchLocalHopMode {
+                                    addr: AppSettings::mihomo_hop_addr(),
+                                    sync_manual_nodes: true,
+                                });
+                            } else {
+                                w.switch_tab(NavTab::Mihomo, window, cx);
+                                w.set_toast(
+                                    ToastKind::Ok,
+                                    "请在订阅节点列表中对任意节点点「设为前置」，即可替代本机 Clash",
+                                );
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(if has_mihomo_hop {
+                        "内置"
+                    } else {
+                        "内置(未选)"
+                    }),
+            );
+
+            for (idx, cand) in self
+                .detected_local_hops
+                .iter()
+                .filter(|c| !c.addr.eq_ignore_ascii_case(&mihomo_hop_addr))
+                .take(3)
+                .enumerate()
+            {
                 let target_addr = cand.addr.clone();
                 let active = hop_raw.eq_ignore_ascii_case(&target_addr);
                 let this_pick = this.clone();
@@ -2990,11 +3233,11 @@ impl Render for Workspace {
                         })
                         .on_click(move |_, _, cx| {
                             let addr = target_addr.clone();
-                            let _ = this_pick.update(cx, |w, cx| {
-                                w.settings.default_local_hop = addr.clone();
-                                w.send_cmd(BackendCmd::SaveSettings(w.settings.clone()));
-                                w.set_toast(ToastKind::Ok, format!("前置跳板已切至 {addr}"));
-                                cx.notify();
+                            let _ = this_pick.update(cx, |w, _| {
+                                w.send_cmd(BackendCmd::SwitchLocalHopMode {
+                                    addr,
+                                    sync_manual_nodes: true,
+                                });
                             });
                         })
                         .child(
@@ -3015,6 +3258,7 @@ impl Render for Workspace {
                 .gap(px(10.))
                 .child(sub_tab_bar(&[
                     ("sub-net-proxies", "代理节点", NavTab::Proxies),
+                    ("sub-net-mihomo", "订阅内核", NavTab::Mihomo),
                     ("sub-net-routing", "出站分流", NavTab::Routing),
                 ]))
                 .child(
@@ -3107,8 +3351,21 @@ impl Render for Workspace {
                                         } else {
                                             palette.status_err
                                         })
+                                        .max_w(px(220.))
+                                        .truncate()
                                         .child(if hop_direct {
                                             "前置跳板: 直连".to_string()
+                                        } else if using_mihomo_hop {
+                                            let node_label = self
+                                                .mihomo
+                                                .hop_node_name
+                                                .as_deref()
+                                                .unwrap_or("未选节点");
+                                            if hop_ok {
+                                                format!("内置前置 :{} · {node_label}", crate::core::models::MIHOMO_HOP_PORT)
+                                            } else {
+                                                format!("内置前置 :{} (离线)", crate::core::models::MIHOMO_HOP_PORT)
+                                            }
                                         } else if self.hop_status.online {
                                             format!(
                                                 "跳板 {} ({}ms)",
@@ -3170,6 +3427,13 @@ impl Render for Workspace {
                 .gap(px(10.))
                 .child(network_header_bar())
                 .child(div().flex_1().min_h_0().child(proxies_view::render(self, &this, &palette)))
+                .into_any_element(),
+            NavTab::Mihomo => v_flex()
+                .size_full()
+                .min_h_0()
+                .gap(px(10.))
+                .child(network_header_bar())
+                .child(div().flex_1().min_h_0().child(mihomo_view::render(self, &this, &palette)))
                 .into_any_element(),
             NavTab::Routing => v_flex()
                 .size_full()
@@ -3377,6 +3641,12 @@ impl Render for Workspace {
             })
             .when(self.export_modal.is_some(), |el| {
                 el.child(modals::render_export_modal(self, &this, &palette))
+            })
+            .when(self.mihomo_sub_modal.is_some(), |el| {
+                el.child(modals::render_mihomo_sub_modal(self, &this, &palette))
+            })
+            .when(self.mihomo_dialer_modal.is_some(), |el| {
+                el.child(modals::render_mihomo_dialer_modal(self, &this, &palette))
             })
             .when(self.proxy_modal.is_some(), |el| {
                 el.child(modals::render_proxy_modal(self, &this, &palette))

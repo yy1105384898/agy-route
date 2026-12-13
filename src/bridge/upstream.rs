@@ -289,52 +289,16 @@ pub async fn dial_through_node(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (hop_scheme, hop_host, hop_port) = parse_local_hop(hop_raw)?;
-            let mut hop_stream =
-                timeout(DIAL_TIMEOUT, TcpStream::connect((hop_host.as_str(), hop_port)))
-                    .await
-                    .map_err(|_| anyhow!("连接本机前置 hop {hop_raw} 超时"))?
-                    .with_context(|| format!("连接本机前置 hop {hop_raw} 失败"))?;
-            let _ = hop_stream.set_nodelay(true);
-
-            // 经前置 hop 透传上游原始主机名/IP，交由 hop 远端解析，防止本地 DNS 泄露或污染
-            let upstream_dial_host = upstream.host.clone();
-
-            match hop_scheme {
-                UpstreamScheme::Socks5 => {
-                    socks5_client_handshake(
-                        &mut hop_stream,
-                        None,
-                        None,
-                        &upstream_dial_host,
-                        upstream.port,
+            // 统一经 dial_through_local_hop 透传上游原始主机名/IP（支持 SOCKS5 失败自动回退 HTTP CONNECT，
+            // 兼容 Mihomo mixed / Clash / v2rayN / HTTP-only 前置跳板）
+            dial_through_local_hop(hop_raw, &upstream.host, upstream.port)
+                .await
+                .with_context(|| {
+                    format!(
+                        "经前置跳板 {hop_raw} 穿透至上游 {}:{} 失败",
+                        upstream.host, upstream.port
                     )
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "经 hop {hop_raw} 穿透至上游 {}:{} 失败",
-                            upstream.host, upstream.port
-                        )
-                    })?;
-                }
-                UpstreamScheme::Http => {
-                    http_connect_handshake(
-                        &mut hop_stream,
-                        None,
-                        None,
-                        &upstream_dial_host,
-                        upstream.port,
-                    )
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "经 HTTP hop {hop_raw} 穿透至上游 {}:{} 失败",
-                            upstream.host, upstream.port
-                        )
-                    })?;
-                }
-            }
-            hop_stream
+                })?
         } else {
             let dial_addr = if let Ok(ip) = upstream.host.parse::<IpAddr>() {
                 SocketAddr::new(ip, upstream.port)

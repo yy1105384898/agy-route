@@ -31,6 +31,17 @@ pub const DEFAULT_IDE_SPLIT_FALLBACK: &str = "auto";
 pub const DEFAULT_GEMINI_BRIDGE_PORT: u16 = 47645;
 pub const DEFAULT_GEMINI_BRIDGE_APPROVAL_WAIT_SECS: u32 = 30;
 pub const GEMINI_WEB_APP_URL: &str = "https://gemini.google.com/app";
+/// 内嵌 Mihomo 内核默认控制端口（与现有 18920/18921/7890 物理隔离，冲突时自动顺延）
+pub const MIHOMO_CONTROL_PORT: u16 = 19920;
+/// 内嵌 Mihomo 作为「内置前置跳板」时监听的本地混合代理端口（HTTP + SOCKS5，替代本机 Clash :7890）
+pub const MIHOMO_HOP_PORT: u16 = 11899;
+/// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
+pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
+pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
+/// 标识由内嵌 Mihomo 订阅生成的 ProxyNode.source 前缀（格式：`mihomo:<sub_id>:<node_name>`）
+pub const MIHOMO_SOURCE_PREFIX: &str = "mihomo:";
+/// 手动覆盖 `dialer-proxy` 为强制直连（清除订阅自带链式前置）的哨兵值
+pub const MIHOMO_DIALER_DIRECT_SENTINEL: &str = "__DIRECT__";
 
 /// 代理桥接工作模式：独立托管（10900-10999 双协议）或直连复用本机已有外部桥接端口（108XX）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -172,6 +183,40 @@ impl ProxyNode {
             "v6 本地 AAAA"
         } else {
             "远端 DNS 透传"
+        }
+    }
+
+    /// 构造绑定到内嵌 Mihomo 订阅节点的标准 `source` 标识。
+    pub fn make_mihomo_source(sub_id: &str, node_name: &str) -> String {
+        format!("{MIHOMO_SOURCE_PREFIX}{sub_id}:{node_name}")
+    }
+
+    /// 是否为内嵌 Mihomo 订阅生成的受管代理节点。
+    pub fn is_mihomo(&self) -> bool {
+        self.source.starts_with(MIHOMO_SOURCE_PREFIX)
+    }
+
+    /// 解析内嵌 Mihomo 节点来源，返回 `(sub_id, node_name)`。
+    pub fn mihomo_ref(&self) -> Option<(&str, &str)> {
+        let rest = self.source.strip_prefix(MIHOMO_SOURCE_PREFIX)?;
+        let (sub_id, node_name) = rest.split_once(':')?;
+        if sub_id.is_empty() || node_name.is_empty() {
+            return None;
+        }
+        Some((sub_id, node_name))
+    }
+
+    /// 若为内嵌 Mihomo 节点，从 `upstream_url`（如 `socks5://127.0.0.1:11900`）提取其内部 listener 端口。
+    pub fn mihomo_listener_port(&self) -> Option<u16> {
+        if !self.is_mihomo() {
+            return None;
+        }
+        let u = url::Url::parse(self.upstream_url.trim()).ok()?;
+        let host = u.host_str()?.to_ascii_lowercase();
+        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+            u.port()
+        } else {
+            None
         }
     }
 }
@@ -802,6 +847,15 @@ pub struct AppSettings {
     /// 可选 Cloudflare Named Tunnel Token（仅本机保存，不在日志或 UI 明文回显）
     #[serde(default)]
     pub gemini_bridge_tunnel_token: String,
+    /// 可选自定义内嵌 Mihomo (Clash Meta) 内核路径；留空自动查找同目录或 `<data_dir>/mihomo/`
+    #[serde(default)]
+    pub mihomo_executable: String,
+    /// 内嵌 Mihomo 选作「内置前置跳板」(:11899) 的订阅 ID（空表示未配置）
+    #[serde(default)]
+    pub mihomo_hop_sub_id: String,
+    /// 内嵌 Mihomo 选作「内置前置跳板」(:11899) 的节点名称（空表示未配置）
+    #[serde(default)]
+    pub mihomo_hop_node_name: String,
     #[serde(default)]
     pub extra: HashMap<String, String>,
 }
@@ -869,6 +923,9 @@ impl Default for AppSettings {
             gemini_bridge_use_proxy_for_tunnel: false,
             gemini_bridge_named_origin: String::new(),
             gemini_bridge_tunnel_token: String::new(),
+            mihomo_executable: String::new(),
+            mihomo_hop_sub_id: String::new(),
+            mihomo_hop_node_name: String::new(),
             extra: HashMap::new(),
         }
     }
@@ -897,6 +954,26 @@ impl AppSettings {
             other => other,
         };
         format!("antigravity/hub/{ver} (aidev_client; os_type={os_type}; arch={arch})")
+    }
+
+    /// 内嵌 Mihomo「内置前置跳板」固定本地地址（`127.0.0.1:11899`）。
+    pub fn mihomo_hop_addr() -> String {
+        format!("127.0.0.1:{MIHOMO_HOP_PORT}")
+    }
+
+    /// 是否已选定某个 Mihomo 订阅节点作为「内置前置跳板」。
+    pub fn has_mihomo_hop(&self) -> bool {
+        !self.mihomo_hop_sub_id.trim().is_empty() && !self.mihomo_hop_node_name.trim().is_empty()
+    }
+
+    /// 当前顶栏 `default_local_hop` 是否正指向内嵌 Mihomo 内置前置端口 (`127.0.0.1:11899`)。
+    pub fn is_using_mihomo_hop(&self) -> bool {
+        let cur = self.default_local_hop.trim();
+        let expected = Self::mihomo_hop_addr();
+        cur.eq_ignore_ascii_case(&expected)
+            || cur.eq_ignore_ascii_case(&format!("socks5://{expected}"))
+            || cur.eq_ignore_ascii_case(&format!("http://{expected}"))
+            || cur.eq_ignore_ascii_case(&format!("localhost:{MIHOMO_HOP_PORT}"))
     }
 }
 
@@ -950,6 +1027,118 @@ pub struct AcpSelfTestReport {
     pub latency_ms: u64,
     pub checked_at: i64,
     pub error: Option<String>,
+}
+
+/// 内嵌 Mihomo 订阅持久化记录（URL 与节点明细均在 SQLite 中加密存储，不向 UI 直接透传敏感明文）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MihomoSubscription {
+    pub id: String,
+    pub name: String,
+    /// 远程订阅链接；本地粘贴/导入时为空字符串
+    #[serde(default)]
+    pub url: String,
+    /// 标准化解析后的 Mihomo proxy JSON 数组字符串（`Vec<serde_json::Value>`）
+    #[serde(default)]
+    pub raw_proxies_json: String,
+    #[serde(default)]
+    pub node_count: usize,
+    #[serde(default)]
+    pub upload_bytes: Option<u64>,
+    #[serde(default)]
+    pub download_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub expire_unix: Option<i64>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// 节点级链式前置覆盖：`node_name -> 前置节点名`（值为 `MIHOMO_DIALER_DIRECT_SENTINEL` 表示强制清除自带链式改直连）
+    #[serde(default)]
+    pub dialer_overrides: HashMap<String, String>,
+}
+
+/// 供 UI 展示的单条 Mihomo 订阅节点脱敏摘要（严禁包含密码、UUID 等密钥）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MihomoNodeSummary {
+    pub sub_id: String,
+    pub sub_name: String,
+    /// 订阅内原始节点名
+    pub name: String,
+    /// 传入 Mihomo 运行配置的唯一节点名（`<sub_prefix>::<name>`，避免多订阅重名冲突）
+    pub runtime_name: String,
+    pub protocol: String,
+    /// 脱敏地址摘要（如 `example.com:443`）
+    pub server_masked: String,
+    /// 订阅配置自带的 `dialer-proxy`
+    #[serde(default)]
+    pub source_dialer: Option<String>,
+    /// 用户手动覆盖的链式前置（可为 `MIHOMO_DIALER_DIRECT_SENTINEL`）
+    #[serde(default)]
+    pub override_dialer: Option<String>,
+    /// 最终生效的链式前置节点名（解析后可直接展示）
+    #[serde(default)]
+    pub effective_dialer: Option<String>,
+    /// 若已启用为账号出口，对应的 `ProxyNode.id`
+    #[serde(default)]
+    pub enabled_proxy_id: Option<String>,
+    /// 若已启用为账号出口，对应的 `:109XX` 本地桥接端口
+    #[serde(default)]
+    pub local_bridge_port: Option<u16>,
+    /// 若已启用为账号出口，对应的 `:119XX` Mihomo 内部 SOCKS5 端口
+    #[serde(default)]
+    pub mihomo_listener_port: Option<u16>,
+    /// 最近经 Mihomo REST API 测得的延迟（ms）
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    /// 该节点是否已被选为「内置前置跳板」(`127.0.0.1:11899`)
+    #[serde(default)]
+    pub is_hop_node: bool,
+}
+
+/// 供 UI 展示的单条订阅脱敏摘要（隐藏订阅 URL 中的敏感查询串/令牌）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MihomoSubscriptionSummary {
+    pub id: String,
+    pub name: String,
+    pub masked_url: String,
+    pub has_url: bool,
+    pub node_count: usize,
+    pub enabled_node_count: usize,
+    pub upload_bytes: Option<u64>,
+    pub download_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub expire_unix: Option<i64>,
+    pub updated_at: i64,
+    pub last_error: Option<String>,
+    pub nodes: Vec<MihomoNodeSummary>,
+}
+
+/// 内嵌 Mihomo 内核运行态与订阅汇总快照（供 UI 与 CLI 观测）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MihomoStatusSnapshot {
+    pub kernel_available: bool,
+    pub kernel_path: Option<String>,
+    pub kernel_version: Option<String>,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub control_port: Option<u16>,
+    pub active_listeners: usize,
+    pub total_proxies_loaded: usize,
+    /// 内置前置端口 (:11899) 当前是否在运行中的 Mihomo 内核中激活监听
+    #[serde(default)]
+    pub hop_active: bool,
+    #[serde(default)]
+    pub hop_port: Option<u16>,
+    #[serde(default)]
+    pub hop_sub_id: Option<String>,
+    #[serde(default)]
+    pub hop_node_name: Option<String>,
+    pub downloading: bool,
+    pub last_error: Option<String>,
+    pub recent_logs: Vec<String>,
+    pub subscriptions: Vec<MihomoSubscriptionSummary>,
 }
 
 #[cfg(test)]

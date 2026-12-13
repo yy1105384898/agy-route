@@ -18,6 +18,8 @@ pub mod keyring_win;
 pub mod mcp_config;
 pub mod mcp_runner;
 pub mod mcp_server;
+pub mod mihomo;
+pub mod mihomo_uri;
 pub mod models;
 pub mod oauth;
 pub mod powertools_bundle;

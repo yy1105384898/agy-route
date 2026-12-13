@@ -55,6 +55,12 @@ use crate::core::gemini_bridge::{
     GeminiBridgeSnapshot, GeminiBridgeSupervisor, add_bridge_workspace, approve_pairing_code,
     detect_firefox_addon_dir, install_or_repair_components, remove_bridge_workspace,
 };
+use crate::core::mihomo::{
+    MihomoSupervisor, delete_subscription_and_cleanup, disable_subscription_node_proxy,
+    download_mihomo_kernel, enable_subscription_node_as_proxy, fetch_subscription_remote,
+    set_node_dialer_override,
+};
+use crate::core::mihomo_uri::parse_subscription_content;
 use crate::core::importer::{
     commit_imported_accounts, detect_browser_registry, ensure_non_empty_import,
     extract_refresh_token_input, format_import_summary, import_from_browser_registry,
@@ -64,7 +70,8 @@ use crate::core::importer::{
 use crate::core::keyring_win::capture_current_keyring_account;
 use crate::core::models::{
     AccountRecord, AppSettings, BridgeMode, BrowserRegistrySummary, CamoufoxStatus, DeviceProfile,
-    GEMINI_WEB_APP_URL, HopStatus, OAuthToken, ProbeResult, ProxyNode, SwitchEvent, SwitchTarget,
+    GEMINI_WEB_APP_URL, HopStatus, MihomoStatusSnapshot, MihomoSubscription, OAuthToken,
+    ProbeResult, ProxyNode, SwitchEvent, SwitchTarget,
 };
 use crate::core::oauth::{
     ensure_fresh_token_via_target, exchange_code_via_target, fetch_userinfo_via_target,
@@ -244,6 +251,55 @@ pub enum BackendCmd {
     },
     RemoveGeminiBridgeWorkspace(String),
     OpenAccountGeminiBridgeWeb(String),
+    /// 内嵌受管 Mihomo 内核：下载官方稳定版二进制至 `<data_dir>/mihomo/`
+    DownloadMihomoKernel,
+    /// 启动或热重载受管 Mihomo 内核（force_run=true 时即使暂无启用节点也启动便于测速）
+    SyncMihomoKernel {
+        force_run: bool,
+    },
+    /// 手动停止受管 Mihomo 内核子进程
+    StopMihomoKernel,
+    /// 新增订阅（支持远程 URL 或粘贴 YAML/分享链接）
+    AddMihomoSubscription {
+        name: String,
+        url: String,
+        raw_content: String,
+    },
+    /// 刷新指定远程订阅（保留已启用节点的 ProxyNode ID、端口映射与账号绑定）
+    RefreshMihomoSubscription(String),
+    /// 删除订阅并清理该订阅派生的代理节点
+    DeleteMihomoSubscription(String),
+    /// 将订阅内指定节点启用为标准账号出口 ProxyNode
+    EnableMihomoNodeAsProxy {
+        sub_id: String,
+        node_name: String,
+    },
+    /// 移出由订阅节点派生的账号出口 ProxyNode
+    DisableMihomoNodeProxy {
+        sub_id: String,
+        node_name: String,
+    },
+    /// 设置或清除订阅节点的链式前置中转（`dialer-proxy`）
+    SetMihomoNodeDialer {
+        sub_id: String,
+        node_name: String,
+        dialer: Option<String>,
+    },
+    /// 对订阅下全部节点并发测速（Mihomo REST API）
+    TestMihomoSubscriptionDelays(String),
+    /// 将订阅内指定节点设为「内置 Mihomo 前置跳板」(:11899)，并闭环切入前置代理、自动迁移残留旧跳板
+    SetMihomoHopNode {
+        sub_id: String,
+        node_name: String,
+    },
+    /// 清除「内置 Mihomo 前置跳板」绑定（若当前正使用 :11899 则安全回退本机直连）
+    ClearMihomoHopNode,
+    /// 顶栏前置来源一键闭环切换（"" = 本机直连，"127.0.0.1:11899" = 内置 Mihomo，其它 = 外部 Clash 等），
+    /// 同步联动出站分流兜底策略与手动节点残留 `local_hop`，并按需启停内嵌 Mihomo
+    SwitchLocalHopMode {
+        addr: String,
+        sync_manual_nodes: bool,
+    },
     Shutdown,
 }
 
@@ -277,6 +333,7 @@ pub struct FullStateSnapshot {
     pub browser_registry: BrowserRegistrySummary,
     pub camoufox: CamoufoxStatus,
     pub gemini_bridge: GeminiBridgeSnapshot,
+    pub mihomo: MihomoStatusSnapshot,
     pub running_browser_profiles: HashSet<String>,
     pub detected_antigravity: DetectedInstall,
     pub detected_agy_cli: Option<String>,
@@ -302,6 +359,7 @@ pub enum BackendEvent {
         running_browser_profiles: HashSet<String>,
         acp_live_sessions: Vec<crate::core::models::AcpLiveSessionSnapshot>,
         gemini_bridge: GeminiBridgeSnapshot,
+        mihomo: MihomoStatusSnapshot,
     },
     AcpSelfTestDone(crate::core::models::AcpSelfTestReport),
     CamoufoxInstallProgress(CamoufoxInstallProgress),
@@ -361,6 +419,8 @@ struct AutoSwitchRuntime {
     switch_lock: Arc<Mutex<()>>,
     /// 受管 Gemini Bridge 本地服务与 Cloudflare 隧道守护控制器
     gemini_bridge: GeminiBridgeSupervisor,
+    /// 内嵌受管 Mihomo (Clash Meta) 内核守护控制器
+    mihomo: MihomoSupervisor,
 }
 
 impl AutoSwitchRuntime {
@@ -378,6 +438,7 @@ impl AutoSwitchRuntime {
             cancel_countdown_tx: Mutex::new(None),
             switch_lock: Arc::new(Mutex::new(())),
             gemini_bridge: GeminiBridgeSupervisor::new(),
+            mihomo: MihomoSupervisor::new(),
         }
     }
 
@@ -506,6 +567,7 @@ async fn collect_snapshot(
     .unwrap_or_default();
     let camoufox = detect_camoufox(&settings, store.data_dir());
     let gemini_bridge = auto_rt.gemini_bridge.snapshot(store.data_dir()).await;
+    let mihomo = auto_rt.mihomo.snapshot(store, &settings).await;
     let events = store.list_switch_events(120)?;
     let (active_keyring_email, active_agy_installation_id) = detect_active_system_state(&settings);
     let recommended_next = rank_auto_switch_candidates_with_egress(
@@ -552,6 +614,7 @@ async fn collect_snapshot(
         browser_registry,
         camoufox,
         gemini_bridge,
+        mihomo,
         running_browser_profiles,
         detected_antigravity,
         detected_agy_cli,
@@ -1090,6 +1153,9 @@ async fn spawn_control_server(
                     let settings = st.load_settings().unwrap_or_default();
                     b.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
                         .await;
+                    if let Err(e) = art.mihomo.sync_with_store(&st, &settings, false).await {
+                        tracing::warn!("POST /api/reload 同步内嵌 Mihomo 失败: {e}");
+                    }
                     if settings.proxy_egress_enabled {
                         if let Ok(proxies) = st.list_proxies() {
                             let _ = b.sync_nodes(&proxies).await;
@@ -1822,6 +1888,9 @@ async fn run_backend_loop(
     bridge
         .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
         .await;
+    if let Err(e) = auto_rt.mihomo.sync_with_store(&store, &settings, false).await {
+        tracing::warn!("冷启动同步内嵌 Mihomo 失败: {e}");
+    }
     if settings.proxy_egress_enabled {
         if let Ok(proxies) = store.list_proxies() {
             let _ = bridge.sync_nodes(&proxies).await;
@@ -1860,6 +1929,7 @@ async fn run_backend_loop(
     let oauth_profile_dir: Arc<tokio::sync::Mutex<Option<PathBuf>>> =
         Arc::new(tokio::sync::Mutex::new(None));
     let camoufox_installing = Arc::new(AtomicBool::new(false));
+    let mihomo_downloading = Arc::new(AtomicBool::new(false));
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -1894,6 +1964,7 @@ async fn run_backend_loop(
                     .await
                     .unwrap_or_default();
                 let gemini_bridge = auto_rt.gemini_bridge.snapshot(store.data_dir()).await;
+                let mihomo = auto_rt.mihomo.snapshot(&store, &settings).await;
                 let _ = evt_tx
                     .send(BackendEvent::TelemetryUpdated {
                         bridges,
@@ -1905,6 +1976,7 @@ async fn run_backend_loop(
                         running_browser_profiles,
                         acp_live_sessions,
                         gemini_bridge,
+                        mihomo,
                     })
                     .await;
             }
@@ -2006,6 +2078,9 @@ async fn run_backend_loop(
                 bridge
                     .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
                     .await;
+                if let Err(e) = auto_rt.mihomo.sync_with_store(&store, &settings, false).await {
+                    tracing::warn!("SyncBridges 同步内嵌 Mihomo 失败: {e}");
+                }
                 if !settings.proxy_egress_enabled {
                     bridge.stop_node_bridges().await;
                     let _ = sync_ide_route_to_active_account(&store, &bridge).await;
@@ -2053,6 +2128,9 @@ async fn run_backend_loop(
                         bridge
                             .set_ide_split_policy(IdeSplitPolicy::from_settings(&s))
                             .await;
+                        if let Err(e) = auto_rt.mihomo.sync_with_store(&store, &s, false).await {
+                            tracing::warn!("SaveSettings 同步内嵌 Mihomo 失败: {e}");
+                        }
                         if s.proxy_egress_enabled {
                             if let Ok(proxies) = store.list_proxies() {
                                 let _ = bridge.sync_nodes(&proxies).await;
@@ -2094,21 +2172,36 @@ async fn run_backend_loop(
                             .set_ide_split_policy(IdeSplitPolicy::from_settings(&s))
                             .await;
                         if enabled {
+                            let mihomo_warn = auto_rt
+                                .mihomo
+                                .sync_with_store(&store, &s, false)
+                                .await
+                                .err()
+                                .map(|e| format!("（Mihomo 内核提示: {e}）"))
+                                .unwrap_or_default();
                             if let Ok(proxies) = store.list_proxies() {
                                 let _ = bridge.sync_nodes(&proxies).await;
                                 bridge.refresh_ide_route_from_nodes(&proxies).await;
                             }
                             let _ = sync_ide_route_to_active_account(&store, &bridge).await;
                             let _ = evt_tx
-                                .send(BackendEvent::ToastOk(
-                                    "已开启账号代理出口（已同步节点桥接与独立路由）".into(),
-                                ))
+                                .send(BackendEvent::ToastOk(format!(
+                                    "已开启账号代理出口（已同步节点桥接与独立路由）{mihomo_warn}"
+                                )))
                                 .await;
                         } else {
                             bridge.stop_node_bridges().await;
+                            let _ = auto_rt.mihomo.sync_with_store(&store, &s, false).await;
                             let _ = sync_ide_route_to_active_account(&store, &bridge).await;
-                            let hop_desc = ProxyTarget::from_hop_setting(&s.default_local_hop)
-                                .display_label();
+                            let hop_desc = if s.is_using_mihomo_hop() && s.has_mihomo_hop() {
+                                format!(
+                                    "内置 Mihomo 前置 :{} ({})",
+                                    crate::core::models::MIHOMO_HOP_PORT,
+                                    s.mihomo_hop_node_name
+                                )
+                            } else {
+                                ProxyTarget::from_hop_setting(&s.default_local_hop).display_label()
+                            };
                             let _ = evt_tx
                                 .send(BackendEvent::ToastOk(format!(
                                     "已关闭账号代理出口并清理节点桥接，当前统一走 {hop_desc}（保留现存出站分流设置）"
@@ -2201,11 +2294,9 @@ async fn run_backend_loop(
             BackendCmd::UpsertProxy(node) => {
                 match store.upsert_proxy(&node) {
                     Ok(()) => {
-                        let egress_on = store
-                            .load_settings()
-                            .map(|s| s.proxy_egress_enabled)
-                            .unwrap_or(true);
-                        if egress_on {
+                        let settings = store.load_settings().unwrap_or_default();
+                        if settings.proxy_egress_enabled {
+                            let _ = auto_rt.mihomo.sync_with_store(&store, &settings, false).await;
                             if let Ok(proxies) = store.list_proxies() {
                                 let _ = bridge.sync_nodes(&proxies).await;
                                 bridge.refresh_ide_route_from_nodes(&proxies).await;
@@ -2248,11 +2339,9 @@ async fn run_backend_loop(
             BackendCmd::DeleteProxy(pid) => {
                 match store.delete_proxy(&pid) {
                     Ok(()) => {
-                        let egress_on = store
-                            .load_settings()
-                            .map(|s| s.proxy_egress_enabled)
-                            .unwrap_or(true);
-                        if egress_on {
+                        let settings = store.load_settings().unwrap_or_default();
+                        if settings.proxy_egress_enabled {
+                            let _ = auto_rt.mihomo.sync_with_store(&store, &settings, false).await;
                             if let Ok(proxies) = store.list_proxies() {
                                 let _ = bridge.sync_nodes(&proxies).await;
                                 bridge.refresh_ide_route_from_nodes(&proxies).await;
@@ -2278,10 +2367,19 @@ async fn run_backend_loop(
                         let _ = tx.send(BackendEvent::ToastErr("出口节点不存在".into())).await;
                         return;
                     };
-                    let egress_on = st
-                        .load_settings()
-                        .map(|s| s.proxy_egress_enabled)
-                        .unwrap_or(true);
+                    let settings = st.load_settings().unwrap_or_default();
+                    let egress_on = settings.proxy_egress_enabled;
+                    if node.is_mihomo() {
+                        if let Err(e) = art.mihomo.sync_with_store(&st, &settings, true).await {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!(
+                                    "拉起内嵌 Mihomo 失败: {e}"
+                                )))
+                                .await;
+                            emit_state(&st, &br, &art, &tx).await;
+                            return;
+                        }
+                    }
                     if let Err(e) = br.ensure_node_running(&node).await {
                         let _ = tx
                             .send(BackendEvent::ToastErr(format!("启动本地桥接失败: {e}")))
@@ -2531,6 +2629,11 @@ async fn run_backend_loop(
                                 "Antigravity CLI (agy)",
                                 "*",
                             ),
+                            "mihomo" => (
+                                "选择 Mihomo 内核可执行文件 (mihomo)",
+                                "Mihomo (mihomo)",
+                                "*",
+                            ),
                             _ => (
                                 "选择 Antigravity.app 应用包或可执行文件",
                                 "Antigravity (Antigravity.app)",
@@ -2548,6 +2651,11 @@ async fn run_backend_loop(
                                 "选择 Antigravity CLI 可执行文件 (agy.exe)",
                                 "Antigravity CLI (agy.exe)",
                                 "agy.exe;*.exe",
+                            ),
+                            "mihomo" => (
+                                "选择 Mihomo 内核可执行文件 (mihomo.exe)",
+                                "Mihomo (mihomo.exe)",
+                                "mihomo.exe;*.exe",
                             ),
                             _ => (
                                 "选择 Antigravity 可执行文件 (Antigravity.exe)",
@@ -2569,6 +2677,9 @@ async fn run_backend_loop(
                             s.camoufox_executable = path_str.clone();
                         } else if target == "agy" {
                             s.agy_executable = path_str.clone();
+                        } else if target == "mihomo" {
+                            s.mihomo_executable = path_str.clone();
+                            art.mihomo.clear_version_cache().await;
                         } else {
                             s.antigravity_classic_executable = path_str.clone();
                         }
@@ -3652,16 +3763,710 @@ async fn run_backend_loop(
                     emit_state(&st, &br, &art, &tx).await;
                 });
             }
+            BackendCmd::DownloadMihomoKernel => {
+                if mihomo_downloading.swap(true, Ordering::SeqCst) {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk("Mihomo 内核已在后台下载中…".into()))
+                        .await;
+                    continue;
+                }
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                let flag = mihomo_downloading.clone();
+                tokio::spawn(async move {
+                    art.mihomo.set_downloading(true).await;
+                    art.mihomo.set_last_error(None).await;
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(
+                            "正在后台下载官方 Mihomo 稳定版内核…".into(),
+                        ))
+                        .await;
+                    emit_state(&st, &br, &art, &tx).await;
+
+                    let settings = st.load_settings().unwrap_or_default();
+                    let primary = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                    let dl_res = match download_mihomo_kernel(st.data_dir(), &primary).await {
+                        Ok(p) => Ok(p),
+                        Err(first_err) if !matches!(primary, ProxyTarget::Direct) => {
+                            download_mihomo_kernel(st.data_dir(), &ProxyTarget::Direct)
+                                .await
+                                .map_err(|direct_err| {
+                                    anyhow!(
+                                        "下载 Mihomo 内核失败（前置: {first_err}；直连回退: {direct_err}）"
+                                    )
+                                })
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    art.mihomo.set_downloading(false).await;
+                    art.mihomo.clear_version_cache().await;
+                    flag.store(false, Ordering::SeqCst);
+
+                    match dl_res {
+                        Ok(exe_path) => {
+                            if settings.proxy_egress_enabled {
+                                let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                                if let Ok(proxies) = st.list_proxies() {
+                                    let _ = br.sync_nodes(&proxies).await;
+                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                }
+                            }
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "Mihomo 内核已就绪: {}",
+                                    exe_path.display()
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            art.mihomo.set_last_error(Some(e.to_string())).await;
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::SyncMihomoKernel { force_run } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    match art.mihomo.sync_with_store(&st, &settings, force_run).await {
+                        Ok(()) => {
+                            if settings.proxy_egress_enabled {
+                                if let Ok(proxies) = st.list_proxies() {
+                                    let _ = br.sync_nodes(&proxies).await;
+                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                }
+                                let _ = sync_ide_route_to_active_account(&st, &br).await;
+                            }
+                            let _ = tx
+                                .send(BackendEvent::ToastOk("内嵌 Mihomo 内核已同步".into()))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::StopMihomoKernel => {
+                auto_rt.mihomo.stop().await;
+                let _ = evt_tx
+                    .send(BackendEvent::ToastOk("已停止内嵌 Mihomo 内核进程".into()))
+                    .await;
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::AddMihomoSubscription {
+                name,
+                url,
+                raw_content,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    let url_trim = url.trim().to_string();
+                    let raw_trim = raw_content.trim().to_string();
+                    let name_trim = name.trim().to_string();
+
+                    let parsed = if !url_trim.is_empty() {
+                        let _ = tx
+                            .send(BackendEvent::ToastOk("正在拉取并解析订阅…".into()))
+                            .await;
+                        fetch_subscription_remote(&url_trim, &settings.default_local_hop)
+                            .await
+                            .map(|(nodes, uinfo, suggested)| {
+                                let final_name = if !name_trim.is_empty() {
+                                    name_trim
+                                } else if let Some(s) = suggested {
+                                    s
+                                } else {
+                                    url::Url::parse(&url_trim)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string))
+                                        .unwrap_or_else(|| "远程订阅".into())
+                                };
+                                (final_name, nodes, uinfo)
+                            })
+                    } else if !raw_trim.is_empty() {
+                        parse_subscription_content(&raw_trim).map(|nodes| {
+                            let final_name = if !name_trim.is_empty() {
+                                name_trim
+                            } else {
+                                "本地导入订阅".into()
+                            };
+                            (final_name, nodes, Default::default())
+                        })
+                    } else {
+                        Err(anyhow!("请输入远程订阅 URL 或粘贴 YAML / 代理分享链接"))
+                    };
+
+                    match parsed {
+                        Ok((final_name, nodes, uinfo)) => {
+                            let now = chrono::Utc::now().timestamp();
+                            let count = nodes.len();
+                            let sub = MihomoSubscription {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                name: final_name.clone(),
+                                url: url_trim,
+                                raw_proxies_json: serde_json::to_string(&nodes)
+                                    .unwrap_or_else(|_| "[]".into()),
+                                node_count: count,
+                                dialer_overrides: HashMap::new(),
+                                upload_bytes: uinfo.upload_bytes,
+                                download_bytes: uinfo.download_bytes,
+                                total_bytes: uinfo.total_bytes,
+                                expire_unix: uinfo.expire_unix,
+                                updated_at: now,
+                                last_error: None,
+                            };
+                            if let Err(e) = st.upsert_mihomo_subscription(&sub) {
+                                let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                            } else {
+                                let _ = tx
+                                    .send(BackendEvent::ToastOk(format!(
+                                        "已导入订阅「{final_name}」，共解析 {count} 个节点"
+                                    )))
+                                    .await;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::RefreshMihomoSubscription(sub_id) => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(Some(mut sub)) = st.get_mihomo_subscription(&sub_id) else {
+                        let _ = tx.send(BackendEvent::ToastErr("未找到指定订阅".into())).await;
+                        return;
+                    };
+                    if sub.url.trim().is_empty() {
+                        let _ = tx
+                            .send(BackendEvent::ToastErr(
+                                "该订阅为本地粘贴导入，无远程 URL 可更新".into(),
+                            ))
+                            .await;
+                        return;
+                    }
+                    let settings = st.load_settings().unwrap_or_default();
+                    match fetch_subscription_remote(&sub.url, &settings.default_local_hop).await {
+                        Ok((nodes, uinfo, _)) => {
+                            let count = nodes.len();
+                            sub.raw_proxies_json = serde_json::to_string(&nodes)
+                                .unwrap_or_else(|_| "[]".into());
+                            sub.node_count = count;
+                            sub.upload_bytes = uinfo.upload_bytes.or(sub.upload_bytes);
+                            sub.download_bytes = uinfo.download_bytes.or(sub.download_bytes);
+                            sub.total_bytes = uinfo.total_bytes.or(sub.total_bytes);
+                            sub.expire_unix = uinfo.expire_unix.or(sub.expire_unix);
+                            sub.updated_at = chrono::Utc::now().timestamp();
+                            sub.last_error = None;
+                            let _ = st.upsert_mihomo_subscription(&sub);
+                            if settings.proxy_egress_enabled {
+                                let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                                if let Ok(proxies) = st.list_proxies() {
+                                    let _ = br.sync_nodes(&proxies).await;
+                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                }
+                            }
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "订阅「{}」已更新，共 {count} 个节点（已保留既有账号绑定）",
+                                    sub.name
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            sub.last_error = Some(e.to_string());
+                            let _ = st.upsert_mihomo_subscription(&sub);
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::DeleteMihomoSubscription(sub_id) => {
+                match delete_subscription_and_cleanup(&store, &sub_id) {
+                    Ok(removed_ids) => {
+                        for pid in &removed_ids {
+                            bridge.stop_node(pid).await;
+                        }
+                        let mut settings = store.load_settings().unwrap_or_default();
+                        let mut cleared_hop = false;
+                        if settings.mihomo_hop_sub_id == sub_id {
+                            settings.mihomo_hop_sub_id.clear();
+                            settings.mihomo_hop_node_name.clear();
+                            if settings.is_using_mihomo_hop() {
+                                settings.default_local_hop.clear();
+                                settings.ide_split_fallback = "direct".into();
+                                let _ = sync_manual_proxy_hops(
+                                    &store,
+                                    Some(&AppSettings::mihomo_hop_addr()),
+                                    None,
+                                );
+                                cleared_hop = true;
+                            }
+                            let _ = store.save_settings(&settings);
+                        }
+                        bridge
+                            .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                            .await;
+                        let _ = auto_rt.mihomo.sync_with_store(&store, &settings, false).await;
+                        if settings.proxy_egress_enabled {
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                                bridge.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                        }
+                        let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                        let mut msg = if removed_ids.is_empty() {
+                            "已删除订阅".to_string()
+                        } else {
+                            format!("已删除订阅，并同步移出 {} 个已启用出口", removed_ids.len())
+                        };
+                        if cleared_hop {
+                            msg.push_str("（内置前置已安全回退为本机直连）");
+                        }
+                        let _ = evt_tx.send(BackendEvent::ToastOk(msg)).await;
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                    }
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::EnableMihomoNodeAsProxy { sub_id, node_name } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    match enable_subscription_node_as_proxy(&st, &sub_id, &node_name) {
+                        Ok(node) => {
+                            let settings = st.load_settings().unwrap_or_default();
+                            if settings.proxy_egress_enabled {
+                                match art.mihomo.sync_with_store(&st, &settings, false).await {
+                                    Ok(()) => {
+                                        if let Ok(proxies) = st.list_proxies() {
+                                            let _ = br.sync_nodes(&proxies).await;
+                                            br.refresh_ide_route_from_nodes(&proxies).await;
+                                        }
+                                        let _ = sync_ide_route_to_active_account(&st, &br).await;
+                                        let _ = tx
+                                            .send(BackendEvent::ToastOk(format!(
+                                                "已启用账号出口「{}」(127.0.0.1:{})，现可在账号管理中绑定",
+                                                node.name, node.local_port
+                                            )))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(BackendEvent::ToastErr(format!(
+                                                "节点已登记为出口 :{}，但拉起 Mihomo 内核失败: {e}",
+                                                node.local_port
+                                            )))
+                                            .await;
+                                    }
+                                }
+                            } else {
+                                let _ = tx
+                                    .send(BackendEvent::ToastOk(format!(
+                                        "已登记账号出口「{}」(:{})，开启顶部「代理出口」总开关后生效",
+                                        node.name, node.local_port
+                                    )))
+                                    .await;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::DisableMihomoNodeProxy { sub_id, node_name } => {
+                match disable_subscription_node_proxy(&store, &sub_id, &node_name) {
+                    Ok(Some(pid)) => {
+                        bridge.stop_node(&pid).await;
+                        let settings = store.load_settings().unwrap_or_default();
+                        if settings.proxy_egress_enabled {
+                            let _ = auto_rt.mihomo.sync_with_store(&store, &settings, false).await;
+                            if let Ok(proxies) = store.list_proxies() {
+                                let _ = bridge.sync_nodes(&proxies).await;
+                                bridge.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                            let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                        }
+                        let _ = evt_tx
+                            .send(BackendEvent::ToastOk(format!(
+                                "已从账号出口移出节点「{node_name}」"
+                            )))
+                            .await;
+                    }
+                    Ok(None) => {
+                        let _ = evt_tx
+                            .send(BackendEvent::ToastOk("该节点当前未启用为出口".into()))
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                    }
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::SetMihomoNodeDialer {
+                sub_id,
+                node_name,
+                dialer,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    match set_node_dialer_override(&st, &sub_id, &node_name, dialer.clone()) {
+                        Ok(()) => {
+                            let settings = st.load_settings().unwrap_or_default();
+                            if settings.proxy_egress_enabled {
+                                let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                            }
+                            let desc = match dialer.as_deref() {
+                                None => "已恢复订阅默认前置设置".to_string(),
+                                Some(crate::core::models::MIHOMO_DIALER_DIRECT_SENTINEL) => {
+                                    "已强制设为直连（取消链式前置）".to_string()
+                                }
+                                Some(target) => format!("已设链式前置中转 -> {target}"),
+                            };
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!("节点「{node_name}」{desc}")))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::TestMihomoSubscriptionDelays(sub_id) => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(
+                            "正在通过内嵌 Mihomo 批量测速（最多 8 并发）…".into(),
+                        ))
+                        .await;
+                    let settings = st.load_settings().unwrap_or_default();
+                    match art
+                        .mihomo
+                        .test_subscription_delays(&st, &settings, &sub_id)
+                        .await
+                    {
+                        Ok((ok_cnt, total)) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "测速完成：{ok_cnt}/{total} 个节点连通"
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::SetMihomoHopNode { sub_id, node_name } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let Some(sub) = st.get_mihomo_subscription(&sub_id)? else {
+                            anyhow::bail!("未找到指定订阅");
+                        };
+                        let raw_list: Vec<serde_json::Value> =
+                            serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
+                        let exists = raw_list.iter().any(|v| {
+                            v.get("name").and_then(serde_json::Value::as_str) == Some(&node_name)
+                        });
+                        if !exists {
+                            anyhow::bail!("订阅「{}」中不存在节点「{node_name}」", sub.name);
+                        }
+
+                        let hop_addr = AppSettings::mihomo_hop_addr();
+                        let mut settings = st.load_settings()?;
+                        settings.mihomo_hop_sub_id = sub_id;
+                        settings.mihomo_hop_node_name = node_name.clone();
+                        settings.default_local_hop = hop_addr.clone();
+                        settings.ide_split_fallback = "auto".into();
+                        st.save_settings(&settings)?;
+
+                        // 自动把原本挂在外部跳板（如 127.0.0.1:7890）上的手动节点统一切到内置前置 :11899，彻底消除残留 7890
+                        let migrated = sync_manual_proxy_hops(&st, None, Some(&hop_addr))?;
+
+                        art.mihomo.sync_with_store(&st, &settings, false).await?;
+                        br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                            .await;
+                        if settings.proxy_egress_enabled {
+                            if let Ok(proxies) = st.list_proxies() {
+                                let _ = br.sync_nodes(&proxies).await;
+                                br.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                        }
+                        let _ = sync_ide_route_to_active_account(&st, &br).await;
+
+                        let mig_note = if migrated > 0 {
+                            format!("，并已将 {migrated} 个手动节点从旧跳板自动迁至内置前置")
+                        } else {
+                            String::new()
+                        };
+                        Ok(format!(
+                            "已将「{node_name}」设为内置前置 ({hop_addr}){mig_note}；现在可关闭本机 Clash"
+                        ))
+                    }
+                    .await;
+
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::ClearMihomoHopNode => {
+                let mut settings = store.load_settings().unwrap_or_default();
+                let was_using = settings.is_using_mihomo_hop();
+                settings.mihomo_hop_sub_id.clear();
+                settings.mihomo_hop_node_name.clear();
+                let mut cleared_nodes = 0usize;
+                if was_using {
+                    settings.default_local_hop.clear();
+                    settings.ide_split_fallback = "direct".into();
+                    cleared_nodes = sync_manual_proxy_hops(
+                        &store,
+                        Some(&AppSettings::mihomo_hop_addr()),
+                        None,
+                    )
+                    .unwrap_or(0);
+                }
+                let _ = store.save_settings(&settings);
+                bridge
+                    .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                    .await;
+                let _ = auto_rt.mihomo.sync_with_store(&store, &settings, false).await;
+                if settings.proxy_egress_enabled {
+                    if let Ok(proxies) = store.list_proxies() {
+                        let _ = bridge.sync_nodes(&proxies).await;
+                        bridge.refresh_ide_route_from_nodes(&proxies).await;
+                    }
+                }
+                let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                let note = if was_using {
+                    if cleared_nodes > 0 {
+                        format!(
+                            "已停用内置前置，分流与 {cleared_nodes} 个手动节点已自动切回本机直连"
+                        )
+                    } else {
+                        "已停用内置前置并切回本机直连".into()
+                    }
+                } else {
+                    "已清除内置前置节点绑定".into()
+                };
+                let _ = evt_tx.send(BackendEvent::ToastOk(note)).await;
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::SwitchLocalHopMode {
+                addr,
+                sync_manual_nodes,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let norm = crate::bridge::normalize_local_hop_input(&addr);
+                        let mihomo_addr = AppSettings::mihomo_hop_addr();
+                        let mut settings = st.load_settings()?;
+
+                        if norm.is_empty() {
+                            // 1. 切为本机直连：联动将分流默认切为本机直连，并清空手动节点残留跳板
+                            settings.default_local_hop.clear();
+                            settings.ide_split_fallback = "direct".into();
+                            st.save_settings(&settings)?;
+                            let cleared = if sync_manual_nodes {
+                                sync_manual_proxy_hops(&st, None, None)?
+                            } else {
+                                0
+                            };
+                            let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                            br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                                .await;
+                            if settings.proxy_egress_enabled {
+                                if let Ok(proxies) = st.list_proxies() {
+                                    let _ = br.sync_nodes(&proxies).await;
+                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                }
+                            }
+                            let _ = sync_ide_route_to_active_account(&st, &br).await;
+                            let extra = if cleared > 0 {
+                                format!("，已自动清理 {cleared} 个手动节点的旧前置跳板")
+                            } else {
+                                String::new()
+                            };
+                            Ok(format!(
+                                "已切为「本机直连」（分流兜底已联动切为本机直连{extra}）"
+                            ))
+                        } else if norm.eq_ignore_ascii_case(&mihomo_addr) {
+                            // 2. 切为内置 Mihomo 前置 (:11899)
+                            if !settings.has_mihomo_hop() {
+                                anyhow::bail!(
+                                    "尚未选定内置前置节点，请先在「网络 → 订阅内核」中对任意节点点击「设为前置」"
+                                );
+                            }
+                            settings.default_local_hop = mihomo_addr.clone();
+                            settings.ide_split_fallback = "auto".into();
+                            st.save_settings(&settings)?;
+                            let migrated = if sync_manual_nodes {
+                                sync_manual_proxy_hops(&st, None, Some(&mihomo_addr))?
+                            } else {
+                                0
+                            };
+                            art.mihomo.sync_with_store(&st, &settings, false).await?;
+                            br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                                .await;
+                            if settings.proxy_egress_enabled {
+                                if let Ok(proxies) = st.list_proxies() {
+                                    let _ = br.sync_nodes(&proxies).await;
+                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                }
+                            }
+                            let _ = sync_ide_route_to_active_account(&st, &br).await;
+                            let extra = if migrated > 0 {
+                                format!("，{migrated} 个手动节点已同步切至内置前置")
+                            } else {
+                                String::new()
+                            };
+                            Ok(format!(
+                                "已切为「内置 Mihomo 前置」({mihomo_addr} · {}){extra}",
+                                settings.mihomo_hop_node_name
+                            ))
+                        } else {
+                            // 3. 切为外部本机代理（如本机 Clash :7890）
+                            settings.default_local_hop = norm.clone();
+                            settings.ide_split_fallback = "auto".into();
+                            st.save_settings(&settings)?;
+                            let migrated = if sync_manual_nodes {
+                                // 将原本挂在已停用内置前置 :11899 或其它旧跳板上的手动节点同步切到新的外部代理
+                                sync_manual_proxy_hops(&st, None, Some(&norm))?
+                            } else {
+                                0
+                            };
+                            let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                            br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                                .await;
+                            if settings.proxy_egress_enabled {
+                                if let Ok(proxies) = st.list_proxies() {
+                                    let _ = br.sync_nodes(&proxies).await;
+                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                }
+                            }
+                            let _ = sync_ide_route_to_active_account(&st, &br).await;
+                            let extra = if migrated > 0 {
+                                format!("，{migrated} 个手动节点跳板已同步切至 {norm}")
+                            } else {
+                                String::new()
+                            };
+                            Ok(format!(
+                                "前置跳板已切至外部代理 {norm}（分流兜底走前置{extra}）"
+                            ))
+                        }
+                    }
+                    .await;
+
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
             BackendCmd::Shutdown => {
                 let _ = monitor_stop_tx.send(true);
                 pt_host.stop();
                 auto_rt.gemini_bridge.stop().await;
+                auto_rt.mihomo.stop().await;
                 let _ = dispose_page_overlay_surfaces().await;
                 bridge.stop_all().await;
                 break;
             }
         }
     }
+}
+
+/// 同步更新非 Mihomo 手动节点的 `local_hop`：
+/// - `only_if_matches == Some(old)`：仅更新当前 `local_hop` 等于 `old` 的手动节点（用于停用/删除内置前置时的精准清理）；
+/// - `only_if_matches == None`：对所有非 Mihomo、非 `local_proxy` 的手动落地节点统一应用 `new_hop`
+///   （即使之前因切换「直连」被清空为 `None`，切回「内置 :11899」或「外部 :7890」时也能立即重新接上前置，彻底闭环）。
+fn sync_manual_proxy_hops(
+    store: &Store,
+    only_if_matches: Option<&str>,
+    new_hop: Option<&str>,
+) -> Result<usize> {
+    let proxies = store.list_proxies()?;
+    let target_hop = new_hop.map(str::trim).filter(|s| !s.is_empty());
+    let mut changed = 0usize;
+    for mut p in proxies {
+        if p.is_mihomo() || p.source == "local_proxy" {
+            continue;
+        }
+        let cur = p.local_hop.as_deref().map(str::trim).unwrap_or("");
+        if let Some(expected) = only_if_matches {
+            if !cur.eq_ignore_ascii_case(expected.trim()) {
+                continue;
+            }
+        }
+        let already_same = match target_hop {
+            Some(t) => cur.eq_ignore_ascii_case(t),
+            None => cur.is_empty(),
+        };
+        if already_same {
+            continue;
+        }
+        p.local_hop = target_hop.map(str::to_string);
+        store.upsert_proxy(&p)?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 async fn ensure_or_reuse_proxy_port(

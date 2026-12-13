@@ -157,6 +157,7 @@ fn workspace_renders_dashboard_accounts_bridge_hub_and_nav_switches(cx: &mut Tes
         },
         camoufox: Default::default(),
         gemini_bridge: Default::default(),
+        mihomo: Default::default(),
         running_browser_profiles: Default::default(),
         detected_antigravity: Default::default(),
         detected_agy_cli: None,
@@ -230,6 +231,13 @@ fn workspace_renders_dashboard_accounts_bridge_hub_and_nav_switches(cx: &mut Tes
             cx.notify();
             assert!(w.dismiss_top_overlay(cx));
             assert!(!w.proxy_filter_menu_open);
+            w.tab = NavTab::Mihomo;
+            cx.notify();
+            w.open_mihomo_sub_modal(window, cx);
+            assert!(w.mihomo_sub_modal.is_some());
+            cx.notify();
+            assert!(w.dismiss_top_overlay(cx));
+            assert!(w.mihomo_sub_modal.is_none());
             w.tab = NavTab::Routing;
             // 验证独立「出站路由」页面的三栏规则自定义增删、跨栏去重与核心护栏拦截
             w.rule_domain_draft = "*.claude.ai".into();
@@ -462,6 +470,7 @@ fn privacy_mask_renders_each_tab_and_modal_without_panic(cx: &mut TestAppContext
         hop_status: HopStatus::default(),
         camoufox: Default::default(),
         gemini_bridge: Default::default(),
+        mihomo: Default::default(),
         running_browser_profiles: Default::default(),
         detected_antigravity: Default::default(),
         detected_agy_cli: None,
@@ -501,6 +510,7 @@ fn privacy_mask_renders_each_tab_and_modal_without_panic(cx: &mut TestAppContext
         NavTab::Dashboard,
         NavTab::Accounts,
         NavTab::Proxies,
+        NavTab::Mihomo,
         NavTab::Routing,
         NavTab::Acp,
         NavTab::Mcp,

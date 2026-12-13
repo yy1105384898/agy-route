@@ -27,6 +27,7 @@ use crate::core::gemini_bridge::{
     GeminiBridgeSupervisor, add_bridge_workspace, approve_pairing_code, detect_firefox_addon_dir,
     install_or_repair_components, remove_bridge_workspace,
 };
+use crate::core::mihomo::{detect_mihomo_executable, read_mihomo_version};
 use crate::core::ide_ui::{dispose_page_overlay_surfaces, probe_and_inject_once_cli};
 use crate::core::importer::{
     commit_imported_accounts, detect_antigravity_tools_accounts_dir,
@@ -144,6 +145,7 @@ async fn dispatch_cli(sub: &str, rest: &[String]) -> Result<i32> {
         "add-rt" => cmd_add_rt(rest).await,
         "browser" => cmd_browser(rest).await,
         "bridge" | "gemini-bridge" => cmd_gemini_bridge(rest).await,
+        "mihomo" => cmd_mihomo(rest).await,
         "proxy" => cmd_proxy(rest).await,
         "import" => cmd_import(rest),
         "export" => cmd_export(rest),
@@ -221,6 +223,7 @@ fn print_help() {
                 ("proxy probe <名称|端口>", "单节点探测出口 IP 与 Google 送中状态"),
                 ("proxy import <relays.json|txt>", "批量导入出口代理节点"),
                 ("proxy sync-registry [--external]", "一键同步外部代理台账文件（registry.json）"),
+                ("mihomo status [--json]", "查看内嵌 Mihomo 内核探测、订阅数量与已启用出口映射"),
             ],
         ),
         (
@@ -3655,5 +3658,109 @@ async fn cmd_gemini_bridge(args: &[String]) -> Result<i32> {
         other => bail!(
             "未知 bridge 子命令: {other}（支持 status / open / tunnel / approve / add-project / remove-project / install）"
         ),
+    }
+}
+
+async fn cmd_mihomo(rest: &[String]) -> Result<i32> {
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("status");
+    let json_out = has_flag(rest, "--json");
+    match sub {
+        "status" => {
+            let store = Store::open_default()?;
+            let settings = store.load_settings()?;
+            let kernel_path = detect_mihomo_executable(store.data_dir(), &settings);
+            let kernel_version = kernel_path.as_deref().and_then(read_mihomo_version);
+            let subs = store.list_mihomo_subscriptions()?;
+            let proxies = store.list_proxies()?;
+            let enabled_mihomo: Vec<_> = proxies
+                .iter()
+                .filter(|p| p.enabled && p.is_mihomo())
+                .collect();
+
+            if json_out {
+                let payload = serde_json::json!({
+                    "kernel_available": kernel_path.is_some(),
+                    "kernel_path": kernel_path.as_ref().map(|p| p.display().to_string()),
+                    "kernel_version": kernel_version,
+                    "proxy_egress_enabled": settings.proxy_egress_enabled,
+                    "default_local_hop": settings.default_local_hop,
+                    "using_mihomo_hop": settings.is_using_mihomo_hop(),
+                    "hop_node_name": if settings.has_mihomo_hop() {
+                        Some(settings.mihomo_hop_node_name.clone())
+                    } else {
+                        None
+                    },
+                    "subscription_count": subs.len(),
+                    "enabled_node_count": enabled_mihomo.len(),
+                    "subscriptions": subs.iter().map(|s| {
+                        let nodes: Vec<serde_json::Value> =
+                            serde_json::from_str(&s.raw_proxies_json).unwrap_or_default();
+                        serde_json::json!({
+                            "id": s.id,
+                            "name": s.name,
+                            "node_count": nodes.len(),
+                            "dialer_override_count": s.dialer_overrides.len(),
+                            "updated_at": s.updated_at,
+                            "last_error": s.last_error,
+                        })
+                    }).collect::<Vec<_>>(),
+                    "enabled_nodes": enabled_mihomo.iter().map(|p| serde_json::json!({
+                        "proxy_id": p.id,
+                        "name": p.name,
+                        "local_port": p.local_port,
+                        "listener_port": p.mihomo_listener_port(),
+                        "source": p.source,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(0);
+            }
+
+            let theme = Theme::stdout();
+            theme.print_header("Mihomo 内嵌订阅内核状态", None);
+            if let Some(p) = &kernel_path {
+                println!(
+                    "  内核状态  : {}  ({})",
+                    theme.green("已就绪"),
+                    p.display()
+                );
+                if let Some(v) = &kernel_version {
+                    println!("  内核版本  : {v}");
+                }
+            } else {
+                println!(
+                    "  内核状态  : {}  （可在桌面端「网络 → 订阅内核」一键下载官方版）",
+                    theme.yellow("未安装")
+                );
+            }
+            println!(
+                "  代理出口  : {}",
+                if settings.proxy_egress_enabled {
+                    theme.green("已开启")
+                } else {
+                    theme.yellow("已关闭（内核保持休眠）")
+                }
+            );
+            println!(
+                "  订阅 / 启用出口 : {} 个订阅 / {} 个已启用账号出口",
+                subs.len(),
+                enabled_mihomo.len()
+            );
+            if !enabled_mihomo.is_empty() {
+                println!();
+                for p in &enabled_mihomo {
+                    let lp = p
+                        .mihomo_listener_port()
+                        .map(|n| format!(":{n}"))
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "  - {}  出口 :{}  <- Mihomo listener {}",
+                        p.name, p.local_port, lp
+                    );
+                }
+            }
+            Ok(0)
+        }
+        other => bail!("未知 mihomo 子命令: {other}（目前支持 status [--json]）"),
     }
 }

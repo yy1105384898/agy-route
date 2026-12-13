@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::core::models::{
     AccountRecord, AppSettings, BRIDGE_PORT_MAX, BRIDGE_PORT_MIN, BridgeMode, DeviceProfile,
-    OAuthToken, ProbeResult, ProxyNode, QuotaSnapshot, SwitchEvent,
+    MIHOMO_LISTENER_PORT_MAX, MIHOMO_LISTENER_PORT_MIN, MihomoSubscription, OAuthToken,
+    ProbeResult, ProxyNode, QuotaSnapshot, SwitchEvent,
 };
 
 const DPAPI_PREFIX: &str = "dpapi_v1:";
@@ -788,6 +789,21 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mihomo_subscriptions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url_enc TEXT NOT NULL DEFAULT '',
+                raw_proxies_json_enc TEXT NOT NULL DEFAULT '',
+                node_count INTEGER NOT NULL DEFAULT 0,
+                upload_bytes INTEGER,
+                download_bytes INTEGER,
+                total_bytes INTEGER,
+                expire_unix INTEGER,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                dialer_overrides_json TEXT NOT NULL DEFAULT '{}'
+            );
             ",
         )?;
 
@@ -1048,6 +1064,149 @@ impl Store {
         let conn = self.conn()?;
         conn.execute("DELETE FROM proxies WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    // ---------- Mihomo Subscriptions ----------
+
+    pub fn list_mihomo_subscriptions(&self) -> Result<Vec<MihomoSubscription>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, url_enc, raw_proxies_json_enc, node_count,
+                    upload_bytes, download_bytes, total_bytes, expire_unix,
+                    updated_at, last_error, dialer_overrides_json
+             FROM mihomo_subscriptions
+             ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let url_enc: String = r.get(2)?;
+            let raw_enc: String = r.get(3)?;
+            let node_count_i: i64 = r.get(4)?;
+            let upload_i: Option<i64> = r.get(5)?;
+            let download_i: Option<i64> = r.get(6)?;
+            let total_i: Option<i64> = r.get(7)?;
+            let overrides_json: String = r.get(11)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                url_enc,
+                raw_enc,
+                node_count_i.max(0) as usize,
+                upload_i.and_then(|v| u64::try_from(v).ok()),
+                download_i.and_then(|v| u64::try_from(v).ok()),
+                total_i.and_then(|v| u64::try_from(v).ok()),
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                overrides_json,
+            ))
+        })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let (
+                id,
+                name,
+                url_enc,
+                raw_enc,
+                node_count,
+                upload_bytes,
+                download_bytes,
+                total_bytes,
+                expire_unix,
+                updated_at,
+                last_error,
+                overrides_json,
+            ) = row?;
+            let url = unprotect_secret(&url_enc).unwrap_or_default();
+            let raw_proxies_json = unprotect_secret(&raw_enc).unwrap_or_else(|_| "[]".into());
+            let dialer_overrides = serde_json::from_str(&overrides_json).unwrap_or_default();
+            list.push(MihomoSubscription {
+                id,
+                name,
+                url,
+                raw_proxies_json,
+                node_count,
+                upload_bytes,
+                download_bytes,
+                total_bytes,
+                expire_unix,
+                updated_at,
+                last_error,
+                dialer_overrides,
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn get_mihomo_subscription(&self, id: &str) -> Result<Option<MihomoSubscription>> {
+        let all = self.list_mihomo_subscriptions()?;
+        Ok(all.into_iter().find(|s| s.id == id))
+    }
+
+    pub fn upsert_mihomo_subscription(&self, sub: &MihomoSubscription) -> Result<()> {
+        let conn = self.conn()?;
+        let url_enc = protect_secret(sub.url.trim())?;
+        let raw_enc = protect_secret(&sub.raw_proxies_json)?;
+        let overrides_json = serde_json::to_string(&sub.dialer_overrides)?;
+        conn.execute(
+            "INSERT INTO mihomo_subscriptions (
+                id, name, url_enc, raw_proxies_json_enc, node_count,
+                upload_bytes, download_bytes, total_bytes, expire_unix,
+                updated_at, last_error, dialer_overrides_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                url_enc = excluded.url_enc,
+                raw_proxies_json_enc = excluded.raw_proxies_json_enc,
+                node_count = excluded.node_count,
+                upload_bytes = excluded.upload_bytes,
+                download_bytes = excluded.download_bytes,
+                total_bytes = excluded.total_bytes,
+                expire_unix = excluded.expire_unix,
+                updated_at = excluded.updated_at,
+                last_error = excluded.last_error,
+                dialer_overrides_json = excluded.dialer_overrides_json",
+            params![
+                sub.id,
+                sub.name,
+                url_enc,
+                raw_enc,
+                sub.node_count as i64,
+                sub.upload_bytes.map(|v| v as i64),
+                sub.download_bytes.map(|v| v as i64),
+                sub.total_bytes.map(|v| v as i64),
+                sub.expire_unix,
+                sub.updated_at,
+                sub.last_error,
+                overrides_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mihomo_subscription(&self, id: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM mihomo_subscriptions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 分配一个未占用的 Mihomo 内部 SOCKS5 listener 端口（`11900..=11999`）。
+    pub fn allocate_free_mihomo_listener_port(&self) -> Result<u16> {
+        let proxies = self.list_proxies()?;
+        let used: std::collections::HashSet<u16> = proxies
+            .iter()
+            .filter_map(|p| p.mihomo_listener_port())
+            .collect();
+        for port in MIHOMO_LISTENER_PORT_MIN..=MIHOMO_LISTENER_PORT_MAX {
+            if !used.contains(&port) {
+                return Ok(port);
+            }
+        }
+        bail!(
+            "内嵌 Mihomo 端口池 {}-{} 已满，请先停用部分未使用的订阅出口",
+            MIHOMO_LISTENER_PORT_MIN,
+            MIHOMO_LISTENER_PORT_MAX
+        )
     }
 
     // ---------- Accounts ----------
