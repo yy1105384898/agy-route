@@ -38,70 +38,6 @@ pub fn render(
 
     let kernel_card = render_kernel_status_card(ws, this, palette, total_enabled_nodes);
 
-    let egress_off_banner = if !ws.settings.proxy_egress_enabled {
-        let this_reopen = this.clone();
-        Some(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .px(px(14.))
-                .py(px(9.))
-                .rounded_xl()
-                .bg(palette.warn_tint)
-                .border_1()
-                .border_color(palette.status_warn.opacity(0.45))
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(status_dot(palette.accent_amber, true, 6.5))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .text_color(palette.text_primary)
-                                .child(if m.hop_active {
-                                    format!(
-                                        "顶部「代理出口总开关」当前已关闭：已停止全部 :109XX 账号出口，内置 Mihomo 仅保持内置前置 :{} ({}) 服务分流。",
-                                        MIHOMO_HOP_PORT,
-                                        m.hop_node_name.as_deref().unwrap_or("-")
-                                    )
-                                } else {
-                                    "顶部「代理出口总开关」当前已关闭：内嵌 Mihomo 内核处于休眠状态，仍可管理订阅或登记节点，开启总开关或「设为前置」后自动拉起。".to_string()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("mihomo-reopen-egress")
-                        .flex_shrink_0()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded_lg()
-                        .bg(palette.primary_bg)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.primary_fg)
-                        .on_click(move |_, _, cx| {
-                            let _ = this_reopen.update(cx, |w, cx| {
-                                w.toggle_proxy_egress(true, cx);
-                            });
-                        })
-                        .child("开启代理出口"),
-                ),
-        )
-    } else {
-        None
-    };
-
     let body: AnyElement = if m.subscriptions.is_empty() {
         render_empty_subscriptions(this, palette).into_any_element()
     } else if let Some(sub) = selected_sub {
@@ -211,7 +147,6 @@ pub fn render(
         .min_w_0()
         .gap(px(10.))
         .child(kernel_card)
-        .when_some(egress_off_banner, |el, b| el.child(b))
         .child(body)
         .when_some(logs_section, |el, l| el.child(l))
 }
