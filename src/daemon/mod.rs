@@ -2283,12 +2283,13 @@ async fn run_backend_loop(
                             .set_ide_split_policy(IdeSplitPolicy::from_settings(&s))
                             .await;
                         if enabled {
+                            let kernel_name = s.active_kernel_display_name();
                             let mihomo_warn = auto_rt
                                 .mihomo
                                 .sync_with_store(&store, &s, false)
                                 .await
                                 .err()
-                                .map(|e| format!("（Mihomo 内核提示: {e}）"))
+                                .map(|e| format!("（{kernel_name} 内核提示: {e}）"))
                                 .unwrap_or_default();
                             if let Ok(proxies) = store.list_proxies() {
                                 let _ = bridge.sync_nodes(&proxies).await;
@@ -2306,7 +2307,8 @@ async fn run_backend_loop(
                             let _ = sync_ide_route_to_active_account(&store, &bridge).await;
                             let hop_desc = if s.is_using_mihomo_hop() && s.has_mihomo_hop() {
                                 format!(
-                                    "内置 Mihomo 前置 :{} ({})",
+                                    "{} 前置 :{} ({})",
+                                    s.builtin_hop_short_name(),
                                     crate::core::models::MIHOMO_HOP_PORT,
                                     s.mihomo_hop_node_name
                                 )
@@ -2499,9 +2501,10 @@ async fn run_backend_loop(
                             mihomo_temp_opened = true;
                         }
                         if let Err(e) = art.mihomo.sync_with_store(&st, &probe_settings, true).await {
+                            let kernel_name = probe_settings.active_kernel_display_name();
                             let _ = tx
                                 .send(BackendEvent::ToastErr(format!(
-                                    "拉起内嵌 Mihomo 失败: {e}"
+                                    "拉起内嵌 {kernel_name} 失败: {e}"
                                 )))
                                 .await;
                             emit_state(&st, &br, &art, &tx).await;
@@ -4261,8 +4264,11 @@ async fn run_backend_loop(
                                 }
                                 let _ = sync_ide_route_to_active_account(&st, &br).await;
                             }
+                            let kernel_name = settings.active_kernel_display_name();
                             let _ = tx
-                                .send(BackendEvent::ToastOk("内嵌 Mihomo 内核已同步".into()))
+                                .send(BackendEvent::ToastOk(format!(
+                                    "内嵌 {kernel_name} 内核已同步"
+                                )))
                                 .await;
                         }
                         Err(e) => {
@@ -4273,9 +4279,15 @@ async fn run_backend_loop(
                 });
             }
             BackendCmd::StopMihomoKernel => {
+                let kernel_name = store
+                    .load_settings()
+                    .unwrap_or_default()
+                    .active_kernel_display_name();
                 auto_rt.mihomo.stop().await;
                 let _ = evt_tx
-                    .send(BackendEvent::ToastOk("已停止内嵌 Mihomo 内核进程".into()))
+                    .send(BackendEvent::ToastOk(format!(
+                        "已停止内嵌 {kernel_name} 内核进程"
+                    )))
                     .await;
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
@@ -4494,9 +4506,10 @@ async fn run_backend_loop(
                                             .await;
                                     }
                                     Err(e) => {
+                                        let kernel_name = settings.active_kernel_display_name();
                                         let _ = tx
                                             .send(BackendEvent::ToastErr(format!(
-                                                "节点已登记为出口 :{}，但拉起 Mihomo 内核失败: {e}",
+                                                "节点已登记为出口 :{}，但拉起 {kernel_name} 内核失败: {e}",
                                                 node.local_port
                                             )))
                                             .await;
@@ -4588,12 +4601,13 @@ async fn run_backend_loop(
                 let art = auto_rt.clone();
                 let tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx
-                        .send(BackendEvent::ToastOk(
-                            "正在通过内嵌 Mihomo 批量测速（最多 8 并发）…".into(),
-                        ))
-                        .await;
                     let settings = st.load_settings().unwrap_or_default();
+                    let kernel_name = settings.active_kernel_display_name();
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(format!(
+                            "正在通过内嵌 {kernel_name} 批量测速（最多 12 并发）…"
+                        )))
+                        .await;
                     match art
                         .mihomo
                         .test_subscription_delays(&st, &settings, &sub_id)
@@ -4826,8 +4840,9 @@ async fn run_backend_loop(
                             } else {
                                 String::new()
                             };
+                            let hop_label = settings.builtin_hop_short_name();
                             Ok(format!(
-                                "已切为「内置 Mihomo 前置」({mihomo_addr} · {}){extra}",
+                                "已切为「{hop_label}前置」({mihomo_addr} · {}){extra}",
                                 settings.mihomo_hop_node_name
                             ))
                         } else {
@@ -4906,8 +4921,9 @@ async fn run_backend_loop(
                                 } else {
                                     String::new()
                                 };
+                                let hop_label = settings.builtin_hop_short_name();
                                 format!(
-                                    "已切换「内置Clash-家宽落地」模式（账号出口开 · 前置走内置 :{} {}{extra}）",
+                                    "已切换「{hop_label}-家宽落地」模式（账号出口开 · 前置走内置 :{} {}{extra}）",
                                     crate::core::models::MIHOMO_HOP_PORT,
                                     settings.mihomo_hop_node_name
                                 )
@@ -4950,9 +4966,10 @@ async fn run_backend_loop(
                                 )
                             }
                             NetworkPresetKind::MihomoOnly => {
+                                let hop_label = settings.builtin_hop_short_name();
                                 if !settings.has_mihomo_hop() {
                                     anyhow::bail!(
-                                        "尚未选定内置前置节点，请先选择 1 个订阅节点作为内置 Clash 前置"
+                                        "尚未选定内置前置节点，请先选择 1 个订阅节点作为{hop_label}前置"
                                     );
                                 }
                                 settings.proxy_egress_enabled = false;
@@ -4960,7 +4977,7 @@ async fn run_backend_loop(
                                 settings.ide_split_fallback = "auto".into();
                                 st.save_settings(&settings)?;
                                 format!(
-                                    "已切换「仅走内置Clash」模式（已停用 :109XX 家宽落地，全部走内置 :{} {}）",
+                                    "已切换「仅走{hop_label}」模式（已停用 :109XX 家宽落地，全部走内置 :{} {}）",
                                     crate::core::models::MIHOMO_HOP_PORT,
                                     settings.mihomo_hop_node_name
                                 )
@@ -5599,10 +5616,11 @@ async fn apply_mihomo_hop_node_inner(
     let _ = sync_ide_route_to_active_account(st, br).await;
     pt.broadcast_settings(st.data_dir(), &settings).await;
 
+    let hop_label = settings.builtin_hop_short_name();
     let mode_tag = match enable_egress {
-        Some(true) => "（已切入「内置Clash-家宽落地」模式）",
-        Some(false) => "（已切入「仅走内置Clash」模式）",
-        None => "",
+        Some(true) => format!("（已切入「{hop_label}-家宽落地」模式）"),
+        Some(false) => format!("（已切入「仅走{hop_label}」模式）"),
+        None => String::new(),
     };
     let mig_note = if migrated > 0 {
         format!("，{migrated} 个手动节点已对齐内置前置")

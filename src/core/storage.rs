@@ -1203,7 +1203,7 @@ impl Store {
             }
         }
         bail!(
-            "内嵌 Mihomo 端口池 {}-{} 已满，请先停用部分未使用的订阅出口",
+            "内嵌订阅节点端口池 {}-{} 已满，请先停用部分未使用的订阅出口",
             MIHOMO_LISTENER_PORT_MIN,
             MIHOMO_LISTENER_PORT_MAX
         )

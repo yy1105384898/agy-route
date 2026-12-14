@@ -23,10 +23,11 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
     let hop_addr = ws.settings.default_local_hop.trim().to_string();
     let has_hop = !hop_addr.is_empty();
     let using_mihomo_hop = ws.settings.is_using_mihomo_hop();
+    let builtin_hop_name = ws.settings.builtin_hop_short_name();
     let hop_display = if using_mihomo_hop {
         match ws.mihomo.hop_node_name.as_deref() {
-            Some(n) => format!("内置 Mihomo :{MIHOMO_HOP_PORT} · {n}"),
-            None => format!("内置 Mihomo :{MIHOMO_HOP_PORT}"),
+            Some(n) => format!("{builtin_hop_name} :{MIHOMO_HOP_PORT} · {n}"),
+            None => format!("{builtin_hop_name} :{MIHOMO_HOP_PORT}"),
         }
     } else {
         hop_addr.clone()
@@ -1245,7 +1246,9 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                     div()
                                         .text_size(px(11.))
                                         .text_color(palette.text_secondary)
-                                        .child("点击右侧可一键切为「本机直连」或「内置 Mihomo 前置」，并自动清理旧手动节点残留跳板，避免反重力反复重连。"),
+                                        .child(format!(
+                                            "点击右侧可一键切为「本机直连」或「{builtin_hop_name}前置」，并自动清理旧手动节点残留跳板，避免反重力反复重连。"
+                                        )),
                                 ),
                         ),
                 )
@@ -1308,9 +1311,9 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                     });
                                 })
                                 .child(if has_mihomo_hop {
-                                    "切内置 Mihomo"
+                                    format!("切{builtin_hop_name}")
                                 } else {
-                                    "去设内置前置"
+                                    "去设内置前置".to_string()
                                 }),
                         ),
                 ),

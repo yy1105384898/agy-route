@@ -639,10 +639,21 @@ pub(crate) fn creates_dialer_cycle(
 }
 
 fn pick_free_control_port() -> u16 {
-    for offset in 0..40u16 {
-        let port = MIHOMO_CONTROL_PORT.saturating_add(offset);
-        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+    // 1. 优先常规控制口段及避让段（Windows Hyper-V / WinNAT 可能动态将 19802-20601 等划入 excludedportrange）
+    for base in [MIHOMO_CONTROL_PORT, 29920u16, 39920u16] {
+        for offset in 0..40u16 {
+            let port = base.saturating_add(offset);
+            if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+    }
+    // 2. 终极兜底：直接向操作系统申请一个必然不在保留区间且未被占用的随机空闲端口
+    if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            if addr.port() > 0 {
+                return addr.port();
+            }
         }
     }
     0
@@ -659,7 +670,7 @@ fn build_local_api_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .no_proxy()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .context("构造 Mihomo 本地控制面 HTTP 客户端失败")
+        .context("构造内嵌内核本地控制面 HTTP 客户端失败")
 }
 
 /// 清洗 Mihomo 日志中的潜在密码/UUID/secret，避免落入 UI 内存日志。
@@ -992,12 +1003,13 @@ impl MihomoSupervisor {
             (alive, g.control_port, g.secret.clone(), g.last_yaml.clone())
         };
 
+        let kernel_name = settings.active_kernel_display_name();
         let (ctrl_port, secret) = if alive && cur_port.is_some() && !cur_secret.is_empty() {
             (cur_port.unwrap(), cur_secret)
         } else {
             let port = pick_free_control_port();
             if port == 0 {
-                bail!("无法为内嵌内核分配空闲本地控制端口（19920-19959 均被占用）");
+                bail!("无法为内嵌 {kernel_name} 分配空闲本地控制端口（常规区间与系统随机端口均不可用）");
             }
             (port, random_hex_secret())
         };
@@ -1153,8 +1165,8 @@ impl MihomoSupervisor {
             }
         }
 
-        // 轮询等待 Mihomo 控制面 `/version` 与内置前置口（若启用）就绪
-        if let Err(e) = wait_mihomo_ready(ctrl_port, &secret).await {
+        // 轮询等待内嵌内核控制面 `/version` 与内置前置口（若启用）就绪
+        if let Err(e) = wait_mihomo_ready(ctrl_port, &secret, kernel_name).await {
             let recent_err = {
                 let logs = logs_arc.lock().await;
                 logs.back().cloned()
@@ -1205,7 +1217,7 @@ impl MihomoSupervisor {
         let (ctrl_port, secret) = {
             let g = self.inner.lock().await;
             let Some(p) = g.control_port else {
-                bail!("Mihomo 内核未就绪");
+                bail!("内嵌 {} 内核未就绪", settings.active_kernel_display_name());
             };
             (p, g.secret.clone())
         };
@@ -1494,7 +1506,7 @@ async fn reload_mihomo_via_api(port: u16, secret: &str, yaml_path: &Path) -> Res
     Ok(())
 }
 
-async fn wait_mihomo_ready(port: u16, secret: &str) -> Result<()> {
+async fn wait_mihomo_ready(port: u16, secret: &str, kernel_name: &str) -> Result<()> {
     let client = build_local_api_client(2)?;
     let url = format!("http://127.0.0.1:{port}/version");
     for _ in 0..25 {
@@ -1510,7 +1522,7 @@ async fn wait_mihomo_ready(port: u16, secret: &str) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    bail!("内嵌 Mihomo 内核启动超时（控制端口 127.0.0.1:{port} 未响应）")
+    bail!("内嵌 {kernel_name} 内核启动超时（控制端口 127.0.0.1:{port} 未响应）")
 }
 
 fn encode_path_segment(raw: &str) -> String {
@@ -1578,7 +1590,7 @@ pub fn enable_subscription_node_as_proxy(
         upstream_url: format!("socks5://127.0.0.1:{listener_port}"),
         local_hop: None,
         prefer_ipv6_local_dns: false,
-        nature: format!("Mihomo · {}", sub.name),
+        nature: format!("订阅 · {}", sub.name),
         enabled: true,
         bridge_mode: BridgeMode::Managed,
         external_port: None,
@@ -1591,7 +1603,7 @@ pub fn enable_subscription_node_as_proxy(
         hk_redirected: None,
         last_checked_at: None,
         last_error: None,
-        notes: format!("来自内嵌 Mihomo 订阅「{}」", sub.name),
+        notes: format!("来自内嵌订阅「{}」", sub.name),
     };
     store.upsert_proxy(&node)?;
     Ok(node)
@@ -1808,5 +1820,15 @@ mod tests {
         assert!(store.list_mihomo_subscriptions().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pick_free_control_port_returns_bindable_port() {
+        let port = pick_free_control_port();
+        assert!(port > 0, "pick_free_control_port 必须返回非零可用端口");
+        assert!(
+            StdTcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "返回的本地控制端口 {port} 应当可绑定"
+        );
     }
 }

@@ -134,12 +134,13 @@ pub fn render(
         ws.ide_router.total_conns + ws.bridges.iter().map(|b| b.total_conns).sum::<u64>();
     let ide_sub = format!("入口 :{} · 累计 {router_conns} 连接", ws.ide_router.port);
 
-    // ---------- 节点 2：中转层（内置Clash / 本机Clash / 直连） ----------
+    let builtin_hop_name = ws.settings.builtin_hop_short_name();
+    // ---------- 节点 2：中转层（内置sing-box / 内置Clash / 本机Clash / 直连） ----------
     let (hop_title, hop_badge, hop_sub, hop_tone, hop_dimmed) = if hop_direct {
         (
             "直连（无中转）".to_string(),
             "已跳过".to_string(),
-            "点击可切内置Clash".to_string(),
+            format!("点击可切{builtin_hop_name}"),
             NodeTone::Muted,
             true,
         )
@@ -340,8 +341,11 @@ pub fn render(
         palette,
         move |window, cx| {
             let _ = this_hop.update(cx, |w, cx| {
+                let hop_label = w.settings.builtin_hop_short_name();
                 w.open_mihomo_hop_picker_modal(
-                    Some("选择 1 个订阅节点作为内置 Clash 中转（选完立即生效）：".into()),
+                    Some(format!(
+                        "选择 1 个订阅节点作为{hop_label}中转（选完立即生效）："
+                    )),
                     None,
                     window,
                     cx,

@@ -225,7 +225,7 @@ pub fn render_account_manage_modal(
                                                 .text_size(px(9.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(palette.accent_indigo)
-                                                .child("Mihomo"),
+                                                .child(ws.settings.active_kernel_display_name()),
                                         )
                                     }),
                             )
@@ -237,7 +237,7 @@ pub fn render_account_manage_modal(
                                     .child(format!(
                                         "{} · {ip} · {bind_tag}",
                                         if p.is_mihomo() {
-                                            "Mihomo 订阅"
+                                            "订阅节点"
                                         } else {
                                             p.bridge_mode.label()
                                         }
@@ -1654,7 +1654,7 @@ pub fn render_oauth_modal(
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(palette.accent_indigo)
-                                        .child("Mihomo"),
+                                        .child(ws.settings.active_kernel_display_name()),
                                 )
                             }),
                     )
@@ -6004,7 +6004,7 @@ pub fn render_mihomo_dialer_modal(
                 .text_size(px(11.5))
                 .text_color(palette.text_secondary)
                 .child(format!(
-                    "{current_desc}（对应 Mihomo dialer-proxy，自动防环路死锁；修改后立即热重载生效）"
+                    "{current_desc}（对应 sing-box detour / Mihomo dialer-proxy，自动防环路死锁；修改后立即热重载生效）"
                 )),
         )
         // 快捷模式：恢复订阅默认 / 强制直连

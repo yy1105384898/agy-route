@@ -1342,7 +1342,8 @@ impl Workspace {
     pub fn egress_fallback_label(&self) -> String {
         if self.settings.is_using_mihomo_hop() && self.settings.has_mihomo_hop() {
             return format!(
-                "内置 Mihomo 前置 :{} ({})",
+                "{} 前置 :{} ({})",
+                self.settings.builtin_hop_short_name(),
                 crate::core::models::MIHOMO_HOP_PORT,
                 self.settings.mihomo_hop_node_name
             );
@@ -3793,11 +3794,14 @@ impl Render for Workspace {
                     .on_click(move |_, window, cx| {
                         let ext = ext_addr.clone();
                         let _ = this_p.update(cx, |w, cx| {
+                            let hop_label = w.settings.builtin_hop_short_name();
                             if preset == NetworkPresetKind::MihomoAllInOne
                                 && !w.settings.has_mihomo_hop()
                             {
                                 w.open_mihomo_hop_picker_modal(
-                                    Some("请选择 1 个稳定节点作为全局前置，选完将自动开启「内置Clash-家宽落地」模式：".into()),
+                                    Some(format!(
+                                        "请选择 1 个稳定节点作为全局前置，选完将自动开启「{hop_label}-家宽落地」模式："
+                                    )),
                                     Some(true),
                                     window,
                                     cx,
@@ -3807,7 +3811,9 @@ impl Render for Workspace {
                             if preset == NetworkPresetKind::MihomoOnly {
                                 if !w.settings.has_mihomo_hop() {
                                     w.open_mihomo_hop_picker_modal(
-                                        Some("请选择 1 个稳定节点作为内置 Clash 前置，选完将自动进入「仅走内置Clash」模式：".into()),
+                                        Some(format!(
+                                            "请选择 1 个稳定节点作为{hop_label}前置，选完将自动进入「仅走{hop_label}」模式："
+                                        )),
                                         Some(false),
                                         window,
                                         cx,
@@ -3821,7 +3827,7 @@ impl Render for Workspace {
                                 });
                                 w.open_mihomo_hop_picker_modal(
                                     Some(format!(
-                                        "已切入「仅走内置Clash」，当前在用节点为「{cur_name}」；可直接改选其他节点或关闭保持不变："
+                                        "已切入「仅走{hop_label}」，当前在用节点为「{cur_name}」；可直接改选其他节点或关闭保持不变："
                                     )),
                                     Some(false),
                                     window,
@@ -4000,8 +4006,11 @@ impl Render for Workspace {
                                         .on_click(move |_, window, cx| {
                                             let _ = this_flow_click.update(cx, |w, cx| {
                                                 if !hop_ok || !w.settings.proxy_egress_enabled {
+                                                    let hop_label = w.settings.builtin_hop_short_name();
                                                     w.open_mihomo_hop_picker_modal(
-                                                        Some("选择 1 个订阅节点作为内置 Clash 中转：".into()),
+                                                        Some(format!(
+                                                            "选择 1 个订阅节点作为{hop_label}中转："
+                                                        )),
                                                         None,
                                                         window,
                                                         cx,

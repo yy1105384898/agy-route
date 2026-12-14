@@ -1195,7 +1195,7 @@ fn render_bridge_card(
                                     .text_size(px(9.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.accent_indigo)
-                                    .child("Mihomo"),
+                                    .child(ws.settings.active_kernel_display_name()),
                             )
                         })
                         .when(hk_bad, |el| {
