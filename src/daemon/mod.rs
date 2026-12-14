@@ -316,6 +316,8 @@ pub enum BackendCmd {
     },
     /// 对订阅下全部节点并发测速（Mihomo REST API）
     TestMihomoSubscriptionDelays(String),
+    /// 对指定的 Mihomo 订阅节点列表 `(sub_id, node_name)` 并发测速（列表为空时测全部订阅节点）
+    TestMihomoNodesDelays(Vec<(String, String)>),
     /// 将订阅内指定节点设为「内置 Mihomo 前置跳板」(:11899)，并闭环切入前置代理、自动迁移残留旧跳板
     SetMihomoHopNode {
         sub_id: String,
@@ -454,6 +456,8 @@ pub enum BackendEvent {
     UpdateProgress(AppUpdateProgress),
     /// 安装程序已拉起，通知主窗口优雅退出让安装程序覆盖文件
     RequestAppExit,
+    /// 内嵌 Mihomo 测速任务结束（无论成功失败均通知前端复位测速中状态）
+    MihomoDelayTestFinished,
 }
 
 #[derive(Clone)]
@@ -2473,8 +2477,16 @@ async fn run_backend_loop(
                     };
                     let settings = st.load_settings().unwrap_or_default();
                     let egress_on = settings.proxy_egress_enabled;
+                    let mut mihomo_temp_opened = false;
                     if node.is_mihomo() {
-                        if let Err(e) = art.mihomo.sync_with_store(&st, &settings, true).await {
+                        // 即使在「仅走内置Clash」模式下（proxy_egress_enabled=false），点「测送中」时也临时为 Mihomo
+                        // 开放对应 :119XX 内部 listener 并等待端口真正就绪，测完后自动恢复原状。
+                        let mut probe_settings = settings.clone();
+                        if !probe_settings.proxy_egress_enabled {
+                            probe_settings.proxy_egress_enabled = true;
+                            mihomo_temp_opened = true;
+                        }
+                        if let Err(e) = art.mihomo.sync_with_store(&st, &probe_settings, true).await {
                             let _ = tx
                                 .send(BackendEvent::ToastErr(format!(
                                     "拉起内嵌 Mihomo 失败: {e}"
@@ -2483,8 +2495,18 @@ async fn run_backend_loop(
                             emit_state(&st, &br, &art, &tx).await;
                             return;
                         }
+                        if let Some(mport) = node
+                            .upstream_url
+                            .rsplit_once(':')
+                            .and_then(|(_, p)| p.trim_end_matches('/').parse::<u16>().ok())
+                        {
+                            let _ = crate::core::mihomo::wait_local_port_ready(mport, 2500).await;
+                        }
                     }
                     if let Err(e) = br.ensure_node_running(&node).await {
+                        if mihomo_temp_opened {
+                            let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                        }
                         let _ = tx
                             .send(BackendEvent::ToastErr(format!("启动本地桥接失败: {e}")))
                             .await;
@@ -2498,6 +2520,9 @@ async fn run_backend_loop(
                         }
                     } else {
                         br.stop_node(&pid).await;
+                        if mihomo_temp_opened {
+                            let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                        }
                     }
                     let _ = tx.send(BackendEvent::ProxyProbed(res)).await;
                     emit_state(&st, &br, &art, &tx).await;
@@ -4296,6 +4321,42 @@ async fn run_backend_loop(
                             let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
                         }
                     }
+                    let _ = tx.send(BackendEvent::MihomoDelayTestFinished).await;
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::TestMihomoNodesDelays(targets) => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let count_hint = if targets.is_empty() {
+                        "全部订阅节点".to_string()
+                    } else if targets.len() == 1 {
+                        format!("节点「{}」", targets[0].1)
+                    } else {
+                        format!("当前 {} 个节点", targets.len())
+                    };
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(format!(
+                            "正在测速 {count_hint}…"
+                        )))
+                        .await;
+                    let settings = st.load_settings().unwrap_or_default();
+                    match art.mihomo.test_nodes_delays(&st, &settings, targets).await {
+                        Ok((ok_cnt, total)) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "测速完成：{ok_cnt}/{total} 个节点连通（已按延迟排序）"
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    let _ = tx.send(BackendEvent::MihomoDelayTestFinished).await;
                     emit_state(&st, &br, &art, &tx).await;
                 });
             }

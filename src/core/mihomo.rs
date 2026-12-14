@@ -1101,12 +1101,31 @@ impl MihomoSupervisor {
         Ok(())
     }
 
-    /// 对指定订阅的所有节点经 Mihomo REST API 并发测速（8 并发限流），结果缓存于内存快照。
+    /// 对指定订阅的所有节点经 Mihomo REST API 并发测速，结果缓存于内存快照。
     pub async fn test_subscription_delays(
         &self,
         store: &Store,
         settings: &AppSettings,
         sub_id: &str,
+    ) -> Result<(usize, usize)> {
+        let Some(sub) = store.get_mihomo_subscription(sub_id)? else {
+            bail!("未找到指定订阅");
+        };
+        let nodes: Vec<Value> = serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
+        let targets: Vec<(String, String)> = nodes
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .map(|n| (sub.id.clone(), n.to_string()))
+            .collect();
+        self.test_nodes_delays(store, settings, targets).await
+    }
+
+    /// 对指定 `(sub_id, node_name)` 列表并发测速（12 并发限流）；列表为空时自动测试全部订阅节点。
+    pub async fn test_nodes_delays(
+        &self,
+        store: &Store,
+        settings: &AppSettings,
+        targets: Vec<(String, String)>,
     ) -> Result<(usize, usize)> {
         self.sync_with_store(store, settings, true).await?;
 
@@ -1118,22 +1137,39 @@ impl MihomoSupervisor {
             (p, g.secret.clone())
         };
 
-        let Some(sub) = store.get_mihomo_subscription(sub_id)? else {
-            bail!("未找到指定订阅");
+        let runtime_names: Vec<String> = if targets.is_empty() {
+            let subs = store.list_mihomo_subscriptions().unwrap_or_default();
+            let mut out = Vec::new();
+            for sub in subs {
+                let nodes: Vec<Value> =
+                    serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
+                for n in nodes
+                    .iter()
+                    .filter_map(|v| v.get("name").and_then(Value::as_str))
+                {
+                    out.push(runtime_proxy_name(&sub.id, n));
+                }
+            }
+            out
+        } else {
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(targets.len());
+            for (sid, name) in targets {
+                let rname = runtime_proxy_name(&sid, &name);
+                if seen.insert(rname.clone()) {
+                    out.push(rname);
+                }
+            }
+            out
         };
-        let nodes: Vec<Value> = serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
-        let runtime_names: Vec<String> = nodes
-            .iter()
-            .filter_map(|v| v.get("name").and_then(Value::as_str))
-            .map(|n| runtime_proxy_name(&sub.id, n))
-            .collect();
+
         let total = runtime_names.len();
         if total == 0 {
             return Ok((0, 0));
         }
 
         let client = build_local_api_client(8)?;
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(12));
         let mut handles = Vec::with_capacity(total);
 
         for rname in runtime_names {
@@ -1307,7 +1343,7 @@ impl MihomoSupervisor {
     }
 }
 
-async fn wait_local_port_ready(port: u16, timeout_ms: u64) -> bool {
+pub(crate) async fn wait_local_port_ready(port: u16, timeout_ms: u64) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     while tokio::time::Instant::now() < deadline {
         if tokio::net::TcpStream::connect(("127.0.0.1", port))

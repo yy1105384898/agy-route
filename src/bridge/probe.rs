@@ -236,42 +236,47 @@ pub async fn probe_node_via_bridge(node: &ProxyNode) -> ProbeResult {
         }
     };
 
-    // 1. 实测公网出口 IP 与延迟（HTTP CONNECT 路径）
+    // 1. 实测公网出口 IP 与延迟（HTTP CONNECT 路径，多源兜底防单一探测站抖动）
     let start = Instant::now();
-    let egress_ip = match client.get("https://api64.ipify.org").send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let text = resp.text().await.unwrap_or_default().trim().to_string();
-            if text.is_empty() { None } else { Some(text) }
+    let ip_endpoints = [
+        "https://api64.ipify.org",
+        "https://api.ipify.org",
+        "https://ifconfig.me/ip",
+    ];
+    let mut egress_ip: Option<String> = None;
+    let mut last_ip_err: Option<String> = None;
+    for ep in ip_endpoints {
+        match client.get(ep).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let text = resp.text().await.unwrap_or_default().trim().to_string();
+                if !text.is_empty() && text.len() <= 64 {
+                    egress_ip = Some(text);
+                    break;
+                }
+                last_ip_err = Some(format!("{ep} 返回空响应"));
+            }
+            Ok(resp) => {
+                last_ip_err = Some(format!("{ep} 返回 HTTP {}", resp.status()));
+            }
+            Err(e) => {
+                last_ip_err = Some(format!("出口探测连接失败: {e}"));
+            }
         }
-        Ok(resp) => {
-            return ProbeResult {
-                proxy_id: node.id.clone(),
-                local_port: effective_port,
-                ok: false,
-                egress_ip: None,
-                latency_ms: Some(start.elapsed().as_millis() as u64),
-                hk_redirected: None,
-                google_oauth_ok: false,
-                socks5_ok: None,
-                detail: format!("api64.ipify.org 返回 HTTP {}", resp.status()),
-                checked_at,
-            };
-        }
-        Err(e) => {
-            return ProbeResult {
-                proxy_id: node.id.clone(),
-                local_port: effective_port,
-                ok: false,
-                egress_ip: None,
-                latency_ms: None,
-                hk_redirected: None,
-                google_oauth_ok: false,
-                socks5_ok: None,
-                detail: format!("出口探测连接失败: {e}"),
-                checked_at,
-            };
-        }
-    };
+    }
+    if egress_ip.is_none() {
+        return ProbeResult {
+            proxy_id: node.id.clone(),
+            local_port: effective_port,
+            ok: false,
+            egress_ip: None,
+            latency_ms: None,
+            hk_redirected: None,
+            google_oauth_ok: false,
+            socks5_ok: None,
+            detail: last_ip_err.unwrap_or_else(|| "出口 IP 探测失败".into()),
+            checked_at,
+        };
+    }
     let latency_ms = start.elapsed().as_millis() as u64;
 
     // 2. Google 送中精准检测：访问 searchdomaincheck，302 跳转 google.com.hk 即实锤送中

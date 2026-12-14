@@ -6196,17 +6196,20 @@ pub fn render_mihomo_hop_picker_modal(
         for (idx, node) in all_nodes.iter().take(150).enumerate() {
             let sid = node.sub_id.clone();
             let nm = node.name.clone();
+            let sid_test = sid.clone();
+            let nm_test = nm.clone();
             let this_pick = this.clone();
+            let this_test_one = this.clone();
             let is_cur = node.is_hop_node;
             let delay_str = node
                 .delay_ms
                 .map(|ms| format!("{ms}ms"))
-                .unwrap_or_else(|| "--".into());
+                .unwrap_or_else(|| "测速".into());
             let delay_color = match node.delay_ms {
                 Some(ms) if ms < 180 => palette.status_ok,
                 Some(ms) if ms < 450 => palette.accent_amber,
                 Some(_) => palette.status_err,
-                None => palette.text_faint,
+                None => palette.text_muted,
             };
 
             list_box = list_box.child(
@@ -6290,10 +6293,33 @@ pub fn render_mihomo_hop_picker_modal(
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                div()
-                                    .text_size(px(11.))
+                                h_flex()
+                                    .id(SharedString::from(format!("hop-picker-test-one-{idx}")))
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .px(px(7.))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(palette.subtle_bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(palette.border_strong))
+                                    .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(delay_color)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let s = sid_test.clone();
+                                        let n = nm_test.clone();
+                                        let _ = this_test_one.update(cx, |w, cx| {
+                                            w.trigger_mihomo_nodes_delay_test(vec![(s, n)], cx);
+                                        });
+                                    })
+                                    .child(lucide_icon(CatalogIcon::Zap, 10., delay_color))
                                     .child(delay_str),
                             )
                             .child(
@@ -6386,6 +6412,24 @@ pub fn render_mihomo_hop_picker_modal(
             )
         })
         .when(has_any_node, |el| {
+            let this_batch_test = this.clone();
+            let testing = ws.mihomo_delay_testing;
+            let filtered_targets: Vec<(String, String)> = if m.search_query.trim().is_empty() {
+                Vec::new()
+            } else {
+                all_nodes
+                    .iter()
+                    .take(150)
+                    .map(|n| (n.sub_id.clone(), n.name.clone()))
+                    .collect()
+            };
+            let test_btn_label = if testing {
+                "测速中…".to_string()
+            } else if filtered_targets.is_empty() {
+                "全部测速".to_string()
+            } else {
+                format!("测当前 {} 个", filtered_targets.len())
+            };
             el.child(
                 h_flex()
                     .w_full()
@@ -6398,7 +6442,44 @@ pub fn render_mihomo_hop_picker_modal(
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(palette.text_muted)
-                            .child(format!("{total_subs} 订阅 · 匹配 {} 节点", all_nodes.len())),
+                            .child(format!("{total_subs} 订阅 · {} 节点", all_nodes.len())),
+                    )
+                    .child(
+                        h_flex()
+                            .id("hop-picker-batch-delay-test")
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded_lg()
+                            .bg(if testing {
+                                palette.warn_tint
+                            } else {
+                                palette.card_solid_bg
+                            })
+                            .border_1()
+                            .border_color(if testing {
+                                palette.accent_amber.opacity(0.45)
+                            } else {
+                                palette.border
+                            })
+                            .when(!testing, |b| b.cursor_pointer().hover(|s| s.bg(palette.subtle_bg)))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if testing {
+                                palette.accent_amber
+                            } else {
+                                palette.text_primary
+                            })
+                            .on_click(move |_, _, cx| {
+                                let targets = filtered_targets.clone();
+                                let _ = this_batch_test.update(cx, |w, cx| {
+                                    w.trigger_mihomo_nodes_delay_test(targets, cx);
+                                });
+                            })
+                            .child(lucide_icon(CatalogIcon::Zap, 11.5, palette.accent_amber))
+                            .child(test_btn_label),
                     ),
             )
         })
@@ -6730,36 +6811,84 @@ pub fn render_account_egress_picker_modal(
                                     .child(subline),
                             ),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let this_probe_one = this.clone();
+                        let pid_probe = p.id.clone();
+                        let is_probing = ws.probing_proxies.contains(&p.id);
+                        let lat_label = if is_probing {
+                            "测速中…".to_string()
+                        } else if let Some(ms) = p.last_latency_ms {
+                            format!("{ms}ms")
+                        } else {
+                            "测速".to_string()
+                        };
+                        h_flex()
                             .flex_shrink_0()
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded_full()
-                            .bg(if is_hk {
-                                palette.err_tint
-                            } else if is_cur {
-                                palette.subtle_bg
-                            } else {
-                                palette.primary_bg
-                            })
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_hk {
-                                palette.status_err
-                            } else if is_cur {
-                                palette.text_secondary
-                            } else {
-                                palette.primary_fg
-                            })
-                            .child(if is_hk {
-                                "已送中"
-                            } else if is_cur {
-                                "当前出口"
-                            } else {
-                                "切换"
-                            }),
-                    ),
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .id(("egress-picker-probe-one", idx))
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(palette.subtle_bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(palette.border_strong))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_probing {
+                                        palette.accent_amber
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let id_c = pid_probe.clone();
+                                        let _ = this_probe_one.update(cx, |w, cx| {
+                                            w.trigger_probe_proxy(id_c, cx);
+                                        });
+                                    })
+                                    .child(lucide_icon(CatalogIcon::Zap, 10., palette.accent_amber))
+                                    .child(lat_label),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded_full()
+                                    .bg(if is_hk {
+                                        palette.err_tint
+                                    } else if is_cur {
+                                        palette.subtle_bg
+                                    } else {
+                                        palette.primary_bg
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_hk {
+                                        palette.status_err
+                                    } else if is_cur {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.primary_fg
+                                    })
+                                    .child(if is_hk {
+                                        "已送中"
+                                    } else if is_cur {
+                                        "当前出口"
+                                    } else {
+                                        "切换"
+                                    }),
+                            )
+                    }),
             );
         }
     }
@@ -6952,6 +7081,15 @@ pub fn render_account_egress_picker_modal(
             )
         })
         .when(!ws.proxies.is_empty(), |el| {
+            let this_probe_all = this.clone();
+            let probe_ids: Vec<String> = candidates
+                .iter()
+                .filter(|p| p.hk_redirected != Some(true))
+                .map(|p| p.id.clone())
+                .collect();
+            let any_probing = probe_ids
+                .iter()
+                .any(|id| ws.probing_proxies.contains(id));
             el.child(
                 h_flex()
                     .w_full()
@@ -6965,9 +7103,49 @@ pub fn render_account_egress_picker_modal(
                             .text_size(px(11.))
                             .text_color(palette.text_muted)
                             .child(format!(
-                                "共 {} 节点（{manual_healthy_count} 个家宽可用）",
+                                "共 {} 节点（{manual_healthy_count} 家宽）",
                                 candidates.len()
                             )),
+                    )
+                    .child(
+                        h_flex()
+                            .id("egress-picker-probe-all")
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded_lg()
+                            .bg(if any_probing {
+                                palette.warn_tint
+                            } else {
+                                palette.card_solid_bg
+                            })
+                            .border_1()
+                            .border_color(if any_probing {
+                                palette.accent_amber.opacity(0.45)
+                            } else {
+                                palette.border
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.subtle_bg))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if any_probing {
+                                palette.accent_amber
+                            } else {
+                                palette.text_primary
+                            })
+                            .on_click(move |_, _, cx| {
+                                let ids = probe_ids.clone();
+                                let _ = this_probe_all.update(cx, |w, cx| {
+                                    for id in ids {
+                                        w.trigger_probe_proxy(id, cx);
+                                    }
+                                });
+                            })
+                            .child(lucide_icon(CatalogIcon::Zap, 11.5, palette.accent_amber))
+                            .child(if any_probing { "测速中…" } else { "全部测速" }),
                     ),
             )
         })

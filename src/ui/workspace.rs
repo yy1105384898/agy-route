@@ -410,6 +410,7 @@ pub struct Workspace {
     pub mihomo_selected_sub_id: Option<String>,
     pub mihomo_only_enabled: bool,
     pub mihomo_logs_expanded: bool,
+    pub mihomo_delay_testing: bool,
     pub network_topology_expanded: bool,
 
     pub accounts: Vec<AccountRecord>,
@@ -575,6 +576,7 @@ impl Workspace {
             mihomo_selected_sub_id: None,
             mihomo_only_enabled: false,
             mihomo_logs_expanded: false,
+            mihomo_delay_testing: false,
             network_topology_expanded: false,
             accounts: Vec::new(),
             proxies: Vec::new(),
@@ -1029,6 +1031,9 @@ impl Workspace {
             BackendEvent::RequestAppExit => {
                 self.send_cmd(BackendCmd::Shutdown);
                 cx.quit();
+            }
+            BackendEvent::MihomoDelayTestFinished => {
+                self.mihomo_delay_testing = false;
             }
         }
         cx.notify();
@@ -2966,6 +2971,19 @@ impl Workspace {
     pub fn trigger_probe_proxy(&mut self, proxy_id: String, cx: &mut Context<Self>) {
         self.probing_proxies.insert(proxy_id.clone());
         self.send_cmd(BackendCmd::ProbeProxy(proxy_id));
+        cx.notify();
+    }
+
+    pub fn trigger_mihomo_nodes_delay_test(
+        &mut self,
+        targets: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mihomo_delay_testing {
+            return;
+        }
+        self.mihomo_delay_testing = true;
+        self.send_cmd(BackendCmd::TestMihomoNodesDelays(targets));
         cx.notify();
     }
 

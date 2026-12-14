@@ -64,7 +64,6 @@ pub fn render(
         .count();
 
     let egress_enabled = ws.settings.proxy_egress_enabled;
-    let fallback_label = ws.egress_fallback_label();
     let enabled_proxies = ws.proxies.iter().filter(|p| p.enabled).count();
     let online_bridges = ws.bridges.iter().filter(|b| b.listening).count();
     let bound_accounts = ws
