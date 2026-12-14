@@ -538,7 +538,11 @@ pub fn convert_clash_proxy_to_singbox(
     tag: &str,
 ) -> Option<Map<String, Value>> {
     let ptype = str_field(obj, "type")?.to_ascii_lowercase();
-    let server = str_field(obj, "server")?;
+    let server_raw = scalar_string_field(obj, "server")?;
+    let server = server_raw.trim_start_matches('[').trim_end_matches(']');
+    if server.is_empty() {
+        return None;
+    }
     let port = port_field(obj, "port")?;
 
     let mut out = Map::new();
@@ -548,11 +552,14 @@ pub fn convert_clash_proxy_to_singbox(
 
     match ptype.as_str() {
         "vless" => {
-            let uuid = str_field(obj, "uuid")?;
+            let uuid = scalar_string_field(obj, "uuid")?;
             out.insert("type".into(), Value::String("vless".into()));
-            out.insert("uuid".into(), Value::String(uuid.to_string()));
+            out.insert("uuid".into(), Value::String(uuid));
             if let Some(flow) = str_field(obj, "flow") {
-                out.insert("flow".into(), Value::String(flow.to_string()));
+                let flow_low = flow.to_ascii_lowercase();
+                if flow_low == "xtls-rprx-vision" || flow_low == "xtls-rprx-vision-udp443" {
+                    out.insert("flow".into(), Value::String("xtls-rprx-vision".into()));
+                }
             }
             out.insert("packet_encoding".into(), Value::String("xudp".into()));
             if let Some(tls) = build_tls_object(obj, false, true) {
@@ -564,9 +571,9 @@ pub fn convert_clash_proxy_to_singbox(
             Some(out)
         }
         "vmess" => {
-            let uuid = str_field(obj, "uuid")?;
+            let uuid = scalar_string_field(obj, "uuid")?;
             out.insert("type".into(), Value::String("vmess".into()));
-            out.insert("uuid".into(), Value::String(uuid.to_string()));
+            out.insert("uuid".into(), Value::String(uuid));
             let security = str_field(obj, "cipher").unwrap_or("auto");
             out.insert("security".into(), Value::String(security.to_string()));
             if let Some(aid) = u64_field(obj, "alterId").or_else(|| u64_field(obj, "alter_id")) {
@@ -581,9 +588,9 @@ pub fn convert_clash_proxy_to_singbox(
             Some(out)
         }
         "trojan" => {
-            let password = str_field(obj, "password")?;
+            let password = scalar_string_field(obj, "password")?;
             out.insert("type".into(), Value::String("trojan".into()));
-            out.insert("password".into(), Value::String(password.to_string()));
+            out.insert("password".into(), Value::String(password));
             if let Some(tls) = build_tls_object(obj, true, true) {
                 out.insert("tls".into(), Value::Object(tls));
             }
@@ -594,10 +601,13 @@ pub fn convert_clash_proxy_to_singbox(
         }
         "ss" | "shadowsocks" => {
             let method = str_field(obj, "cipher").or_else(|| str_field(obj, "method"))?;
-            let password = str_field(obj, "password").unwrap_or("");
+            if !is_supported_singbox_ss_method(method) {
+                return None;
+            }
+            let password = scalar_string_field(obj, "password").unwrap_or_default();
             out.insert("type".into(), Value::String("shadowsocks".into()));
             out.insert("method".into(), Value::String(method.to_string()));
-            out.insert("password".into(), Value::String(password.to_string()));
+            out.insert("password".into(), Value::String(password));
             if let Some(plugin) = str_field(obj, "plugin") {
                 if plugin.eq_ignore_ascii_case("obfs") || plugin.eq_ignore_ascii_case("obfs-local")
                 {
@@ -619,10 +629,10 @@ pub fn convert_clash_proxy_to_singbox(
             Some(out)
         }
         "hysteria2" | "hy2" => {
-            let password = str_field(obj, "password").unwrap_or("");
+            let password = scalar_string_field(obj, "password").unwrap_or_default();
             out.insert("type".into(), Value::String("hysteria2".into()));
             if !password.is_empty() {
-                out.insert("password".into(), Value::String(password.to_string()));
+                out.insert("password".into(), Value::String(password));
             }
             if let Some(up) = parse_mbps_field(obj, "up") {
                 out.insert("up_mbps".into(), Value::from(up));
@@ -633,8 +643,8 @@ pub fn convert_clash_proxy_to_singbox(
             if let Some(obfs_type) = str_field(obj, "obfs") {
                 let mut obfs = Map::new();
                 obfs.insert("type".into(), Value::String(obfs_type.to_string()));
-                if let Some(opw) = str_field(obj, "obfs-password") {
-                    obfs.insert("password".into(), Value::String(opw.to_string()));
+                if let Some(opw) = scalar_string_field(obj, "obfs-password") {
+                    obfs.insert("password".into(), Value::String(opw));
                 }
                 out.insert("obfs".into(), Value::Object(obfs));
             }
@@ -644,11 +654,11 @@ pub fn convert_clash_proxy_to_singbox(
             Some(out)
         }
         "tuic" => {
-            let uuid = str_field(obj, "uuid")?;
+            let uuid = scalar_string_field(obj, "uuid")?;
             out.insert("type".into(), Value::String("tuic".into()));
-            out.insert("uuid".into(), Value::String(uuid.to_string()));
-            if let Some(pw) = str_field(obj, "password") {
-                out.insert("password".into(), Value::String(pw.to_string()));
+            out.insert("uuid".into(), Value::String(uuid));
+            if let Some(pw) = scalar_string_field(obj, "password") {
+                out.insert("password".into(), Value::String(pw));
             }
             if let Some(cc) = str_field(obj, "congestion-controller")
                 .or_else(|| str_field(obj, "congestion_control"))
@@ -669,9 +679,9 @@ pub fn convert_clash_proxy_to_singbox(
             Some(out)
         }
         "anytls" => {
-            let password = str_field(obj, "password")?;
+            let password = scalar_string_field(obj, "password")?;
             out.insert("type".into(), Value::String("anytls".into()));
-            out.insert("password".into(), Value::String(password.to_string()));
+            out.insert("password".into(), Value::String(password));
             if let Some(v) = duration_str_field(obj, "idle-session-check-interval") {
                 out.insert("idle_session_check_interval".into(), Value::String(v));
             }
@@ -689,21 +699,21 @@ pub fn convert_clash_proxy_to_singbox(
         "socks5" | "socks" => {
             out.insert("type".into(), Value::String("socks".into()));
             out.insert("version".into(), Value::String("5".into()));
-            if let Some(u) = str_field(obj, "username") {
-                out.insert("username".into(), Value::String(u.to_string()));
+            if let Some(u) = scalar_string_field(obj, "username") {
+                out.insert("username".into(), Value::String(u));
             }
-            if let Some(p) = str_field(obj, "password") {
-                out.insert("password".into(), Value::String(p.to_string()));
+            if let Some(p) = scalar_string_field(obj, "password") {
+                out.insert("password".into(), Value::String(p));
             }
             Some(out)
         }
         "http" => {
             out.insert("type".into(), Value::String("http".into()));
-            if let Some(u) = str_field(obj, "username") {
-                out.insert("username".into(), Value::String(u.to_string()));
+            if let Some(u) = scalar_string_field(obj, "username") {
+                out.insert("username".into(), Value::String(u));
             }
-            if let Some(p) = str_field(obj, "password") {
-                out.insert("password".into(), Value::String(p.to_string()));
+            if let Some(p) = scalar_string_field(obj, "password") {
+                out.insert("password".into(), Value::String(p));
             }
             if let Some(tls) = build_tls_object(obj, false, false) {
                 out.insert("tls".into(), Value::Object(tls));
@@ -776,12 +786,16 @@ fn build_tls_object(
     }
 
     if let Some(ro) = reality_opts {
-        if let Some(pk) = str_field(ro, "public-key").or_else(|| str_field(ro, "public_key")) {
+        if let Some(pk) =
+            scalar_string_field(ro, "public-key").or_else(|| scalar_string_field(ro, "public_key"))
+        {
             let mut r = Map::new();
             r.insert("enabled".into(), Value::Bool(true));
-            r.insert("public_key".into(), Value::String(pk.to_string()));
-            if let Some(sid) = str_field(ro, "short-id").or_else(|| str_field(ro, "short_id")) {
-                r.insert("short_id".into(), Value::String(sid.to_string()));
+            r.insert("public_key".into(), Value::String(pk));
+            if let Some(sid) = scalar_string_field(ro, "short-id")
+                .or_else(|| scalar_string_field(ro, "short_id"))
+            {
+                r.insert("short_id".into(), Value::String(sid));
             }
             tls.insert("reality".into(), Value::Object(r));
         }
@@ -905,11 +919,52 @@ fn is_valid_utls_fingerprint(fp: &str) -> bool {
     )
 }
 
+fn is_supported_singbox_ss_method(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "2022-blake3-aes-128-gcm"
+            | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-chacha20-poly1305"
+            | "none"
+            | "aes-128-gcm"
+            | "aes-192-gcm"
+            | "aes-256-gcm"
+            | "chacha20-ietf-poly1305"
+            | "xchacha20-ietf-poly1305"
+            | "aes-128-ctr"
+            | "aes-192-ctr"
+            | "aes-256-ctr"
+            | "aes-128-cfb"
+            | "aes-192-cfb"
+            | "aes-256-cfb"
+            | "rc4-md5"
+            | "chacha20-ietf"
+            | "xchacha20"
+    )
+}
+
+fn scalar_string_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    match obj.get(key)? {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn clean_string_map(src: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in src {
         if let Some(s) = v.as_str() {
             out.insert(k.clone(), Value::String(s.to_string()));
+        } else if let Some(n) = v.as_i64() {
+            out.insert(k.clone(), Value::String(n.to_string()));
         }
     }
     out

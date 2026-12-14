@@ -53,7 +53,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for agy-route"; Gro
 [Files]
 Source: "..\target\release\agy-route.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\agy-route-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\mihomo.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; 默认仅随包内置 sing-box.exe（Mihomo 可在界面按需一键下载或指定路径，保持安装包轻量）
 Source: "..\target\release\sing-box.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion

@@ -313,40 +313,6 @@ fn render_kernel_status_card(
         .gap(px(2.))
         .child(
             h_flex()
-                .id("kernel-engine-mihomo")
-                .items_center()
-                .gap(px(4.))
-                .px(px(8.5))
-                .py(px(3.))
-                .rounded_md()
-                .cursor_pointer()
-                .bg(if !is_singbox {
-                    palette.primary_bg
-                } else {
-                    Hsla::transparent_black()
-                })
-                .text_size(px(11.))
-                .font_weight(if !is_singbox {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if !is_singbox {
-                    palette.primary_fg
-                } else {
-                    palette.text_secondary
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = this_eng_m.update(cx, |w, _| {
-                        if w.settings.is_singbox_engine() {
-                            w.send_cmd(BackendCmd::SetProxyKernelEngine("mihomo".into()));
-                        }
-                    });
-                })
-                .child("Mihomo"),
-        )
-        .child(
-            h_flex()
                 .id("kernel-engine-singbox")
                 .items_center()
                 .gap(px(4.))
@@ -377,7 +343,41 @@ fn render_kernel_status_card(
                         }
                     });
                 })
-                .child("sing-box"),
+                .child("sing-box (内置)"),
+        )
+        .child(
+            h_flex()
+                .id("kernel-engine-mihomo")
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.5))
+                .py(px(3.))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if !is_singbox {
+                    palette.primary_bg
+                } else {
+                    Hsla::transparent_black()
+                })
+                .text_size(px(11.))
+                .font_weight(if !is_singbox {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if !is_singbox {
+                    palette.primary_fg
+                } else {
+                    palette.text_secondary
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this_eng_m.update(cx, |w, _| {
+                        if w.settings.is_singbox_engine() {
+                            w.send_cmd(BackendCmd::SetProxyKernelEngine("mihomo".into()));
+                        }
+                    });
+                })
+                .child("Mihomo (可选)"),
         );
 
     v_flex()
