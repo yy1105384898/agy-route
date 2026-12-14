@@ -3620,7 +3620,7 @@ impl Render for Workspace {
                 {
                     Some(h) if h.eq_ignore_ascii_case(&mihomo_hop_addr) => {
                         format!(
-                            "内置(:{})→{egress_base_label}",
+                            "内置Clash(:{})→{egress_base_label}",
                             crate::core::models::MIHOMO_HOP_PORT
                         )
                     }
@@ -3629,18 +3629,34 @@ impl Render for Workspace {
                             .rsplit_once(':')
                             .map(|(_, pt)| format!(":{pt}"))
                             .unwrap_or_else(|| h.to_string());
-                        format!("{short_h}→{egress_base_label}")
+                        format!("本机Clash({short_h})→{egress_base_label}")
                     }
                     None => egress_base_label,
                 },
                 _ => egress_base_label,
             };
-            let hop_dest_label = if hop_direct {
+            let hop_dest_short = if hop_direct {
                 "本机直连".to_string()
             } else if using_mihomo_hop {
-                format!("内置前置(:{})", crate::core::models::MIHOMO_HOP_PORT)
+                format!("内置Clash(:{})", crate::core::models::MIHOMO_HOP_PORT)
             } else {
-                hop_raw.clone()
+                format!("本机Clash({hop_raw})")
+            };
+            let hop_dest_label = if using_mihomo_hop {
+                match self
+                    .mihomo
+                    .hop_node_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(n) => format!(
+                        "内置Clash(:{} · {n})",
+                        crate::core::models::MIHOMO_HOP_PORT
+                    ),
+                    None => hop_dest_short.clone(),
+                }
+            } else {
+                hop_dest_short.clone()
             };
             let split_is_global = self
                 .settings
@@ -3652,13 +3668,13 @@ impl Render for Workspace {
                 .eq_ignore_ascii_case("direct");
 
             let flow_summary = if !egress_enabled {
-                format!("全部流量 → {hop_dest_label}（账号出口已关）")
+                format!("全部流量 → {hop_dest_label}")
             } else if split_is_global {
-                format!("全部流量 → 账号出口 {egress_label}")
+                format!("全部流量 → {egress_label}")
             } else if fallback_direct || hop_direct {
                 format!("Google/AI → {egress_label} ｜ 其余 → 本机直连")
             } else {
-                format!("Google/AI → {egress_label} ｜ 其余 → {hop_dest_label}")
+                format!("Google/AI → {egress_label} ｜ 其余 → {hop_dest_short}")
             };
 
             let preset_btn = |id: &'static str,
@@ -3863,11 +3879,11 @@ impl Render for Workspace {
                     let this_flow_click = this.clone();
                     let flow_clickable = !hop_ok || egress_enabled || using_mihomo_hop;
                     let flow_action_tag = if !hop_ok {
-                        Some("选前置")
+                        Some("选节点")
                     } else if egress_enabled {
                         Some("换出口")
                     } else if using_mihomo_hop {
-                        Some("换前置")
+                        Some("换节点")
                     } else {
                         None
                     };
@@ -4024,8 +4040,12 @@ impl Render for Workspace {
                                         })
                                         .child(if egress_enabled {
                                             "代理出口: 开"
+                                        } else if hop_direct {
+                                            "代理出口: 关（直连）"
+                                        } else if using_mihomo_hop {
+                                            "代理出口: 关（仅走内置Clash）"
                                         } else {
-                                            "代理出口: 关（走前置）"
+                                            "代理出口: 关（仅走本机Clash）"
                                         }),
                                 ),
                         )
@@ -4073,23 +4093,23 @@ impl Render for Workspace {
                                                 .unwrap_or("未选节点");
                                             if hop_ok {
                                                 format!(
-                                                    "内置前置 :{} · {node_label}",
+                                                    "内置Clash :{} · {node_label}",
                                                     crate::core::models::MIHOMO_HOP_PORT
                                                 )
                                             } else {
                                                 format!(
-                                                    "内置前置 :{} (离线)",
+                                                    "内置Clash :{} (离线)",
                                                     crate::core::models::MIHOMO_HOP_PORT
                                                 )
                                             }
                                         } else if self.hop_status.online {
                                             format!(
-                                                "跳板 {} ({}ms)",
+                                                "本机Clash {} ({}ms)",
                                                 self.hop_status.addr,
                                                 self.hop_status.latency_ms.unwrap_or(0)
                                             )
                                         } else {
-                                            format!("跳板 {} (离线)", self.hop_status.addr)
+                                            format!("本机Clash {} (离线)", self.hop_status.addr)
                                         }),
                                 )
                                 .child(hop_quick_pills)

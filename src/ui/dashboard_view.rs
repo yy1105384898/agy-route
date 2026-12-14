@@ -85,20 +85,39 @@ pub fn render(
     let router_conns = ws.ide_router.total_conns
         + ws.bridges.iter().map(|b| b.total_conns).sum::<u64>();
 
+    let using_mihomo_hop = ws.settings.is_using_mihomo_hop();
     let hop_sub = if hop_direct {
         if egress_enabled {
-            "直连上游".to_string()
+            "直连家宽落地".to_string()
         } else {
-            "代理出口已关 · 系统网络".to_string()
+            "代理出口已关 · 本机直连".to_string()
+        }
+    } else if using_mihomo_hop {
+        let node_label = ws
+            .mihomo
+            .hop_node_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未选节点");
+        if ws.hop_status.online || ws.mihomo.hop_active {
+            format!(
+                "内置Clash :{} · {node_label}",
+                crate::core::models::MIHOMO_HOP_PORT
+            )
+        } else {
+            format!(
+                "内置Clash :{} 离线",
+                crate::core::models::MIHOMO_HOP_PORT
+            )
         }
     } else if ws.hop_status.online {
         format!(
-            "跳板 {} · {}ms",
+            "本机Clash {} · {}ms",
             ws.hop_status.addr,
             ws.hop_status.latency_ms.unwrap_or(0)
         )
     } else {
-        format!("跳板 {} 离线", ws.hop_status.addr)
+        format!("本机Clash {} 离线", ws.hop_status.addr)
     };
 
     // 1. 顶部 3 格精炼指标（合并重复的「可用 Pro」与「健康可用」为单一健康账号卡）
@@ -122,7 +141,13 @@ pub fn render(
         .child(kpi_card(
             "代理出口",
             if !egress_enabled {
-                "已关闭 · 走前置".to_string()
+                if hop_direct {
+                    "已关闭 · 直连".to_string()
+                } else if using_mihomo_hop {
+                    "仅走内置Clash".to_string()
+                } else {
+                    "仅走本机Clash".to_string()
+                }
             } else {
                 format!("{online_bridges} / {enabled_proxies} 在线")
             },
