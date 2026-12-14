@@ -1298,7 +1298,12 @@ pub fn render(ws: &Workspace, this: &Entity<Workspace>, palette: &Palette) -> im
                                                 sync_manual_nodes: true,
                                             });
                                         } else {
-                                            w.switch_tab(NavTab::Mihomo, window, cx);
+                                            w.open_mihomo_hop_picker_modal(
+                                                Some("请选择 1 个订阅节点作为内置全局前置，立刻恢复联网：".into()),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     });
                                 })

@@ -35,6 +35,11 @@ pub const GEMINI_WEB_APP_URL: &str = "https://gemini.google.com/app";
 pub const MIHOMO_CONTROL_PORT: u16 = 19920;
 /// 内嵌 Mihomo 作为「内置前置跳板」时监听的本地混合代理端口（HTTP + SOCKS5，替代本机 Clash :7890）
 pub const MIHOMO_HOP_PORT: u16 = 11899;
+/// 默认软件联网更新源（指向个人二开仓库 GitHub Releases，也支持在设置页改为任意自建静态服务器 `latest.json`）
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://api.github.com/repos/yy1105384898/agy-route/releases/latest";
+/// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
+pub const APP_BUILD_ID: &str = "20261214-05";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
@@ -675,6 +680,10 @@ fn default_gemini_bridge_approval_wait_secs() -> u32 {
     DEFAULT_GEMINI_BRIDGE_APPROVAL_WAIT_SECS
 }
 
+fn default_update_feed_url() -> String {
+    DEFAULT_UPDATE_FEED_URL.to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     /// 默认本地前置跳板（如 127.0.0.1:10808）
@@ -856,6 +865,15 @@ pub struct AppSettings {
     /// 内嵌 Mihomo 选作「内置前置跳板」(:11899) 的节点名称（空表示未配置）
     #[serde(default)]
     pub mihomo_hop_node_name: String,
+    /// 前置跳板离线自动接管（检测到外部本机代理如 Clash 7890 退出后，自动切入内置 Mihomo 前置或直连，防止反重力断网重启）
+    #[serde(default = "default_true")]
+    pub auto_hop_failover: bool,
+    /// 启动后静默联网检查新版本（延迟 15 秒，不阻塞冷启动）
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    /// 软件更新源 URL（支持 GitHub Releases API 或任意自建静态服务器 `latest.json`）
+    #[serde(default = "default_update_feed_url")]
+    pub update_feed_url: String,
     #[serde(default)]
     pub extra: HashMap<String, String>,
 }
@@ -926,6 +944,9 @@ impl Default for AppSettings {
             mihomo_executable: String::new(),
             mihomo_hop_sub_id: String::new(),
             mihomo_hop_node_name: String::new(),
+            auto_hop_failover: true,
+            auto_check_update: true,
+            update_feed_url: default_update_feed_url(),
             extra: HashMap::new(),
         }
     }
@@ -1139,6 +1160,36 @@ pub struct MihomoStatusSnapshot {
     pub last_error: Option<String>,
     pub recent_logs: Vec<String>,
     pub subscriptions: Vec<MihomoSubscriptionSummary>,
+}
+
+/// 联网检查到的新版本元数据（兼容 GitHub Releases API 与自建静态 `latest.json`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub current_build_id: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub latest_build_id: Option<String>,
+    pub has_update: bool,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub release_page_url: Option<String>,
+    pub source_label: String,
+    pub checked_at: i64,
+}
+
+/// 软件更新下载与安装进度快照。
+#[derive(Clone, Debug, Default)]
+pub struct AppUpdateProgress {
+    pub active: bool,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub ready_installer_path: Option<String>,
+    pub error: Option<String>,
 }
 
 #[cfg(test)]

@@ -29,4 +29,5 @@ pub mod quota;
 pub mod session_telemetry;
 pub mod storage;
 pub mod switcher;
+pub mod updater;
 pub mod vscdb;

@@ -619,7 +619,7 @@ fn render_kernel_status_card(
                                     Some(hn) => format!(
                                         "已选内置前置节点：{hn}（当前顶栏前置未切至内置 :{MIHOMO_HOP_PORT}）"
                                     ),
-                                    None => "内置前置（替代本机 Clash :7890）：未指定 — 对下方任意稳定中转节点点「设为前置」即可彻底独立运行".to_string(),
+                                    None => "全局前置（替代本机 Clash :7890）：未指定 — 对下方任意稳定中转节点点「设为全局前置」即可彻底独立运行".to_string(),
                                 }),
                         ),
                 )
@@ -1502,7 +1502,7 @@ fn render_node_row(
                             11.,
                             palette.text_muted,
                         ))
-                        .child("中转"),
+                        .child("链式跳板"),
                 )
                 .child(
                     h_flex()
@@ -1551,7 +1551,7 @@ fn render_node_row(
                                 }
                             });
                         })
-                        .child(if is_hop { "已是前置" } else { "设为前置" }),
+                        .child(if is_hop { "全局前置" } else { "设为全局前置" }),
                 )
                 .when_some(probe_pid, |el, pid| {
                     el.child(
@@ -1630,7 +1630,7 @@ fn render_node_row(
                         .child(if is_enabled {
                             "移出出口"
                         } else {
-                            "启用出口"
+                            "加为账号出口"
                         }),
                 ),
         )

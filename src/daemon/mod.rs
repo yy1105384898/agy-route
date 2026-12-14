@@ -69,9 +69,13 @@ use crate::core::importer::{
 };
 use crate::core::keyring_win::capture_current_keyring_account;
 use crate::core::models::{
-    AccountRecord, AppSettings, BridgeMode, BrowserRegistrySummary, CamoufoxStatus, DeviceProfile,
-    GEMINI_WEB_APP_URL, HopStatus, MihomoStatusSnapshot, MihomoSubscription, OAuthToken,
-    ProbeResult, ProxyNode, SwitchEvent, SwitchTarget,
+    AccountRecord, AppSettings, AppUpdateInfo, AppUpdateProgress, BridgeMode,
+    BrowserRegistrySummary, CamoufoxStatus, DeviceProfile, GEMINI_WEB_APP_URL, HopStatus,
+    MihomoStatusSnapshot, MihomoSubscription, OAuthToken, ProbeResult, ProxyNode, SwitchEvent,
+    SwitchTarget,
+};
+use crate::core::updater::{
+    check_for_update, download_update_installer, launch_installer_for_self_update,
 };
 use crate::core::oauth::{
     ensure_fresh_token_via_target, exchange_code_via_target, fetch_userinfo_via_target,
@@ -96,6 +100,31 @@ use crate::core::switcher::{
     perform_account_switch, resolve_account_http_target, resolve_account_query,
     resolve_bound_proxy, sync_ide_route_guarded_for_hot_reload, sync_ide_route_to_active_account,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkPresetKind {
+    /// ① 内置Clash-家宽落地：开账号出口 + 前置走内置 Mihomo :11899 + 分流走前置 + 手动节点同步 :11899
+    MihomoAllInOne,
+    /// ② 直连-家宽落地：开账号出口 + 前置切直连 + 分流兜底切直连 + 清空手动节点跳板
+    DirectEgress,
+    /// ③ 本机Clash-家宽落地：开账号出口 + 前置走外部代理（如 127.0.0.1:7890）+ 分流走前置 + 手动节点同步外部代理
+    ClashPlusEgress,
+    /// ④ 仅走内置Clash：关账号出口停 :109XX + 前置切内置 Mihomo :11899 + 保留现存分流走内置前置
+    MihomoOnly,
+    /// ⑤ 仅走本机Clash：关账号出口停 :109XX + 前置切外部代理（如 127.0.0.1:7890）+ 保留现存分流走本机 Clash
+    ClashOnly,
+}
+
+/// 「选择账号出口节点」弹窗的改绑作用范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountEgressRebindScope {
+    /// 仅改绑当前活跃账号
+    ActiveOnly,
+    /// 改绑当前账号以及与它共用同一旧出口的全部账号
+    SameProxyAccounts,
+    /// 改绑全部启用账号至目标节点
+    AllAccounts,
+}
 
 /// GUI 发往独立 Tokio 后台线程的命令。
 #[derive(Debug)]
@@ -300,6 +329,41 @@ pub enum BackendCmd {
         addr: String,
         sync_manual_nodes: bool,
     },
+    /// 一键应用网络场景预设（原子化同步 proxy_egress_enabled / default_local_hop / ide_split_fallback / 手动节点跳板与 Mihomo）
+    ApplyNetworkPreset {
+        preset: NetworkPresetKind,
+        external_addr: Option<String>,
+    },
+    /// 将单个手动代理节点的 local_hop 一键对齐到当前全局前置设置
+    AlignProxyHopToGlobal {
+        proxy_id: String,
+    },
+    /// 开关「前置离线自动接管」（本机 Clash 退出后自动切入内置 Mihomo 或直连）
+    SetAutoHopFailover(bool),
+    /// 从弹窗选定全局前置节点并一步到位应用（enable_egress = Some(true) 时同步开启账号出口即切入「内置免 Clash」）
+    SetMihomoHopNodeAndApply {
+        sub_id: String,
+        node_name: String,
+        enable_egress: Option<bool>,
+    },
+    /// 从「选择账号出口节点」弹窗改绑当前/同源/全部账号到指定出口节点，
+    /// 自动确保节点启用、手动节点跳板对齐当前全局前置并即时热刷新 :18921 路由
+    RebindAccountEgress {
+        account_id: Option<String>,
+        target_proxy_id: String,
+        scope: AccountEgressRebindScope,
+        cleanup_redundant_mihomo_proxy_id: Option<String>,
+    },
+    /// 一键将全部启用账号轮询均匀分配到可用手动家宽节点并即时热刷新 :18921 路由
+    DistributeAccountsAcrossManualProxies {
+        cleanup_redundant_mihomo_proxy_id: Option<String>,
+    },
+    /// 联网检查软件更新（manual=true 时无论有无新版均给出反馈）
+    CheckAppUpdate {
+        manual: bool,
+    },
+    /// 下载并原地覆盖安装已发现的新版本安装包
+    DownloadAndInstallUpdate(AppUpdateInfo),
     Shutdown,
 }
 
@@ -375,6 +439,21 @@ pub enum BackendEvent {
     ToastOk(String),
     ToastErr(String),
     ShowMainWindow,
+    /// 通知前端弹出「选择全局前置节点」居中弹窗（如后台自动接管时已自动兜底并邀用户确认/改选）
+    PromptPickMihomoHop {
+        reason: String,
+        enable_egress_after_pick: Option<bool>,
+    },
+    /// 通知前端弹出「选择账号出口节点」居中弹窗（如切至开启出口模式但当前账号未绑家宽或与全局前置重复）
+    PromptPickAccountEgress {
+        reason: String,
+    },
+    /// 联网检查更新结果（第 2 个布尔值表示是否用户手动触发）
+    UpdateChecked(Result<AppUpdateInfo, String>, bool),
+    /// 更新安装包下载/校验实时进度
+    UpdateProgress(AppUpdateProgress),
+    /// 安装程序已拉起，通知主窗口优雅退出让安装程序覆盖文件
+    RequestAppExit,
 }
 
 #[derive(Clone)]
@@ -1922,6 +2001,21 @@ async fn run_backend_loop(
         monitor_stop_tx.subscribe(),
     );
 
+    spawn_hop_failover_monitor(
+        store.clone(),
+        bridge.clone(),
+        auto_rt.clone(),
+        pt_host.clone(),
+        evt_tx.clone(),
+        monitor_stop_tx.subscribe(),
+    );
+
+    spawn_startup_update_check(
+        store.clone(),
+        evt_tx.clone(),
+        monitor_stop_tx.subscribe(),
+    );
+
     emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
 
     let oauth_cancel: Arc<tokio::sync::Mutex<Option<watch::Sender<bool>>>> =
@@ -1930,6 +2024,7 @@ async fn run_backend_loop(
         Arc::new(tokio::sync::Mutex::new(None));
     let camoufox_installing = Arc::new(AtomicBool::new(false));
     let mihomo_downloading = Arc::new(AtomicBool::new(false));
+    let app_updating = Arc::new(AtomicBool::new(false));
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -2215,6 +2310,15 @@ async fn run_backend_loop(
                     }
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+                if enabled {
+                    let s_now = store.load_settings().unwrap_or_default();
+                    if let Some(reason) = detect_account_egress_prompt_reason(&store, &s_now, false)
+                    {
+                        let _ = evt_tx
+                            .send(BackendEvent::PromptPickAccountEgress { reason })
+                            .await;
+                    }
+                }
             }
             BackendCmd::ExportAccountsToFile {
                 account_ids,
@@ -4420,6 +4524,650 @@ async fn run_backend_loop(
                     emit_state(&st, &br, &art, &tx).await;
                 });
             }
+            BackendCmd::ApplyNetworkPreset {
+                preset,
+                external_addr,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                let pt = pt_host.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let mut settings = st.load_settings()?;
+                        let mihomo_addr = AppSettings::mihomo_hop_addr();
+
+                        let msg = match preset {
+                            NetworkPresetKind::MihomoAllInOne => {
+                                if !settings.has_mihomo_hop() {
+                                    anyhow::bail!(
+                                        "尚未选定内置前置节点，请先在「订阅内核」中对任意节点点击「设为全局前置」"
+                                    );
+                                }
+                                settings.proxy_egress_enabled = true;
+                                settings.default_local_hop = mihomo_addr.clone();
+                                settings.ide_split_fallback = "auto".into();
+                                st.save_settings(&settings)?;
+                                let migrated =
+                                    sync_manual_proxy_hops(&st, None, Some(&mihomo_addr))?;
+                                let extra = if migrated > 0 {
+                                    format!("，{migrated} 个手动节点已对齐内置前置")
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "已切换「内置Clash-家宽落地」模式（账号出口开 · 前置走内置 :{} {}{extra}）",
+                                    crate::core::models::MIHOMO_HOP_PORT,
+                                    settings.mihomo_hop_node_name
+                                )
+                            }
+                            NetworkPresetKind::DirectEgress => {
+                                settings.proxy_egress_enabled = true;
+                                settings.default_local_hop.clear();
+                                settings.ide_split_fallback = "direct".into();
+                                st.save_settings(&settings)?;
+                                let cleared = sync_manual_proxy_hops(&st, None, None)?;
+                                let extra = if cleared > 0 {
+                                    format!("，已清空 {cleared} 个手动节点的旧前置跳板")
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "已切换「直连-家宽落地」模式（账号出口开 · 前置与分流兜底均直连{extra}）"
+                                )
+                            }
+                            NetworkPresetKind::ClashPlusEgress => {
+                                let chosen = external_addr
+                                    .as_deref()
+                                    .map(crate::bridge::normalize_local_hop_input)
+                                    .filter(|s| {
+                                        !s.is_empty() && !s.eq_ignore_ascii_case(&mihomo_addr)
+                                    })
+                                    .unwrap_or_else(|| "127.0.0.1:7890".into());
+                                settings.proxy_egress_enabled = true;
+                                settings.default_local_hop = chosen.clone();
+                                settings.ide_split_fallback = "auto".into();
+                                st.save_settings(&settings)?;
+                                let migrated = sync_manual_proxy_hops(&st, None, Some(&chosen))?;
+                                let extra = if migrated > 0 {
+                                    format!("，{migrated} 个手动节点已对齐至 {chosen}")
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "已切换「本机Clash-家宽落地」模式（前置 {chosen}{extra}）"
+                                )
+                            }
+                            NetworkPresetKind::MihomoOnly => {
+                                if !settings.has_mihomo_hop() {
+                                    anyhow::bail!(
+                                        "尚未选定内置前置节点，请先选择 1 个订阅节点作为内置 Clash 前置"
+                                    );
+                                }
+                                settings.proxy_egress_enabled = false;
+                                settings.default_local_hop = mihomo_addr.clone();
+                                settings.ide_split_fallback = "auto".into();
+                                st.save_settings(&settings)?;
+                                format!(
+                                    "已切换「仅走内置Clash」模式（已停用 :109XX 家宽落地，全部走内置 :{} {}）",
+                                    crate::core::models::MIHOMO_HOP_PORT,
+                                    settings.mihomo_hop_node_name
+                                )
+                            }
+                            NetworkPresetKind::ClashOnly => {
+                                let chosen = external_addr
+                                    .as_deref()
+                                    .map(crate::bridge::normalize_local_hop_input)
+                                    .filter(|s| {
+                                        !s.is_empty() && !s.eq_ignore_ascii_case(&mihomo_addr)
+                                    })
+                                    .unwrap_or_else(|| "127.0.0.1:7890".into());
+                                settings.proxy_egress_enabled = false;
+                                settings.default_local_hop = chosen.clone();
+                                settings.ide_split_fallback = "auto".into();
+                                st.save_settings(&settings)?;
+                                format!(
+                                    "已切换「仅走本机Clash」模式（已停用 :109XX 家宽落地，全部走 {chosen}）"
+                                )
+                            }
+                        };
+
+                        br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                            .await;
+                        if let Err(e) = art.mihomo.sync_with_store(&st, &settings, false).await {
+                            if !matches!(preset, NetworkPresetKind::DirectEgress) {
+                                tracing::warn!("应用网络预设同步 Mihomo 失败: {e}");
+                            }
+                        }
+                        if settings.proxy_egress_enabled {
+                            if let Ok(proxies) = st.list_proxies() {
+                                let _ = br.sync_nodes(&proxies).await;
+                                br.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                        } else {
+                            br.stop_node_bridges().await;
+                        }
+                        let _ = sync_ide_route_to_active_account(&st, &br).await;
+                        pt.broadcast_settings(st.data_dir(), &settings).await;
+                        Ok(msg)
+                    }
+                    .await;
+
+                    let succeeded = res.is_ok();
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                    if succeeded
+                        && !matches!(
+                            preset,
+                            NetworkPresetKind::MihomoOnly | NetworkPresetKind::ClashOnly
+                        )
+                    {
+                        if let Ok(settings_now) = st.load_settings() {
+                            if let Some(reason) =
+                                detect_account_egress_prompt_reason(&st, &settings_now, false)
+                            {
+                                let _ = tx
+                                    .send(BackendEvent::PromptPickAccountEgress { reason })
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+            BackendCmd::AlignProxyHopToGlobal { proxy_id } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let settings = st.load_settings()?;
+                        let Some(mut node) = st.get_proxy(&proxy_id)? else {
+                            anyhow::bail!("未找到指定代理节点");
+                        };
+                        let global_hop = settings.default_local_hop.trim();
+                        node.local_hop = if global_hop.is_empty() {
+                            None
+                        } else {
+                            Some(global_hop.to_string())
+                        };
+                        let node_name = node.name.clone();
+                        st.upsert_proxy(&node)?;
+                        if settings.proxy_egress_enabled {
+                            if let Ok(proxies) = st.list_proxies() {
+                                let _ = br.sync_nodes(&proxies).await;
+                                br.refresh_ide_route_from_nodes(&proxies).await;
+                            }
+                        }
+                        let hop_label = if global_hop.is_empty() {
+                            "直连".to_string()
+                        } else {
+                            global_hop.to_string()
+                        };
+                        Ok(format!("已将节点「{node_name}」前置跳板对齐为 {hop_label}"))
+                    }
+                    .await;
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::SetAutoHopFailover(enabled) => {
+                let mut s = store.load_settings().unwrap_or_default();
+                s.auto_hop_failover = enabled;
+                if let Err(e) = store.save_settings(&s) {
+                    let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                } else {
+                    let msg = if enabled {
+                        "已开启「前置离线自动接管」：本机 Clash 关闭后将在数秒内自动切至内置前置或直连"
+                    } else {
+                        "已关闭「前置离线自动接管」"
+                    };
+                    let _ = evt_tx.send(BackendEvent::ToastOk(msg.into())).await;
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::SetMihomoHopNodeAndApply {
+                sub_id,
+                node_name,
+                enable_egress,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                let pt = pt_host.clone();
+                tokio::spawn(async move {
+                    let succeeded = match apply_mihomo_hop_node_inner(
+                        &st,
+                        &br,
+                        &art,
+                        &pt,
+                        &sub_id,
+                        &node_name,
+                        enable_egress,
+                    )
+                    .await
+                    {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                            true
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                            false
+                        }
+                    };
+                    emit_state(&st, &br, &art, &tx).await;
+                    if succeeded {
+                        if let Ok(settings_now) = st.load_settings() {
+                            if settings_now.proxy_egress_enabled {
+                                if let Some(reason) =
+                                    detect_account_egress_prompt_reason(&st, &settings_now, false)
+                                {
+                                    let _ = tx
+                                        .send(BackendEvent::PromptPickAccountEgress { reason })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            BackendCmd::RebindAccountEgress {
+                account_id,
+                target_proxy_id,
+                scope,
+                cleanup_redundant_mihomo_proxy_id,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let pt = pt_host.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let mut settings = st.load_settings()?;
+                        let mut settings_changed = false;
+                        if !settings.proxy_egress_enabled {
+                            settings.proxy_egress_enabled = true;
+                            st.save_settings(&settings)?;
+                            settings_changed = true;
+                        }
+
+                        let Some(mut target_node) = st.get_proxy(&target_proxy_id)? else {
+                            anyhow::bail!("未找到目标出口节点");
+                        };
+                        if target_node.hk_redirected == Some(true) {
+                            anyhow::bail!("目标节点「{}」已送中，禁止绑定为账号出口", target_node.name);
+                        }
+
+                        // 确保目标节点处于启用状态，且手动节点的前置跳板已对齐当前全局前置，避免选完不通
+                        let global_hop = settings.default_local_hop.trim();
+                        let desired_hop = if global_hop.is_empty() {
+                            None
+                        } else {
+                            Some(global_hop.to_string())
+                        };
+                        let mut node_dirty = false;
+                        if !target_node.enabled {
+                            target_node.enabled = true;
+                            node_dirty = true;
+                        }
+                        if !target_node.is_mihomo() && target_node.local_hop != desired_hop
+                        {
+                            target_node.local_hop = desired_hop;
+                            node_dirty = true;
+                        }
+                        if node_dirty {
+                            st.upsert_proxy(&target_node)?;
+                        }
+
+                        let accounts = st.list_accounts()?;
+                        let active_acc = resolve_active_account_for_egress(
+                            &st,
+                            &settings,
+                            &accounts,
+                            account_id.as_deref(),
+                        );
+
+                        let old_proxy_id = active_acc
+                            .as_ref()
+                            .and_then(|a| a.bound_proxy_id.clone());
+
+                        let mut rebound_count = 0usize;
+                        for mut acc in accounts {
+                            if acc.disabled {
+                                continue;
+                            }
+                            let should_rebind = match scope {
+                                AccountEgressRebindScope::ActiveOnly => {
+                                    active_acc.as_ref().is_some_and(|a| a.id == acc.id)
+                                }
+                                AccountEgressRebindScope::SameProxyAccounts => {
+                                    if let Some(ref old_pid) = old_proxy_id {
+                                        acc.bound_proxy_id.as_deref() == Some(old_pid.as_str())
+                                            || active_acc.as_ref().is_some_and(|a| a.id == acc.id)
+                                    } else {
+                                        active_acc.as_ref().is_some_and(|a| a.id == acc.id)
+                                    }
+                                }
+                                AccountEgressRebindScope::AllAccounts => true,
+                            };
+                            if should_rebind {
+                                acc.bound_proxy_id = Some(target_node.id.clone());
+                                st.upsert_account(&acc)?;
+                                rebound_count += 1;
+                            }
+                        }
+
+                        if rebound_count == 0 {
+                            anyhow::bail!("未找到可改绑的启用账号");
+                        }
+
+                        // 若勾选清理重复中转出口且已无任何账号占用，安全移出账号出口列表（不影响全局前置）
+                        let mut cleaned_name: Option<String> = None;
+                        if let Some(cid) = cleanup_redundant_mihomo_proxy_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != target_node.id)
+                        {
+                            if let Ok(Some(old_node)) = st.get_proxy(cid) {
+                                let still_used = st
+                                    .list_accounts()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|a| a.bound_proxy_id.as_deref() == Some(cid));
+                                if old_node.is_mihomo() && !still_used {
+                                    let _ = st.delete_proxy(cid);
+                                    cleaned_name = Some(old_node.name);
+                                }
+                            }
+                        }
+
+                        br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                            .await;
+                        if cleaned_name.is_some() || settings_changed {
+                            let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                        }
+                        if let Ok(proxies) = st.list_proxies() {
+                            let _ = br.sync_nodes(&proxies).await;
+                            br.refresh_ide_route_from_nodes(&proxies).await;
+                        }
+                        let _ = sync_ide_route_to_active_account(&st, &br).await;
+                        if settings_changed {
+                            pt.broadcast_settings(st.data_dir(), &settings).await;
+                        }
+
+                        let clean_note = cleaned_name
+                            .map(|n| format!("，并已将重复中转「{n}」移出账号出口（仍保留为全局前置）"))
+                            .unwrap_or_default();
+                        let scope_desc = match scope {
+                            AccountEgressRebindScope::ActiveOnly => "当前账号".to_string(),
+                            AccountEgressRebindScope::SameProxyAccounts => {
+                                format!("{rebound_count} 个同节点账号")
+                            }
+                            AccountEgressRebindScope::AllAccounts => {
+                                format!("全部 {rebound_count} 个启用账号")
+                            }
+                        };
+                        Ok(format!(
+                            "已将{scope_desc}切换至「{} (:{} )」并即时刷新 :18921 路由{clean_note}",
+                            target_node.name,
+                            target_node.effective_port()
+                        )
+                        .replace(" )", ")"))
+                    }
+                    .await;
+
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::DistributeAccountsAcrossManualProxies {
+                cleanup_redundant_mihomo_proxy_id,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let pt = pt_host.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let res: Result<String> = async {
+                        let mut settings = st.load_settings()?;
+                        let mut settings_changed = false;
+                        if !settings.proxy_egress_enabled {
+                            settings.proxy_egress_enabled = true;
+                            st.save_settings(&settings)?;
+                            settings_changed = true;
+                        }
+
+                        let global_hop = settings.default_local_hop.trim();
+                        let desired_hop = if global_hop.is_empty() {
+                            None
+                        } else {
+                            Some(global_hop.to_string())
+                        };
+
+                        let mut manual_nodes: Vec<ProxyNode> = st
+                            .list_proxies()?
+                            .into_iter()
+                            .filter(|p| !p.is_mihomo() && p.hk_redirected != Some(true))
+                            .collect();
+                        manual_nodes.sort_by_key(|p| p.effective_port());
+                        if manual_nodes.is_empty() {
+                            anyhow::bail!("代理池中没有可用的手动家宽节点");
+                        }
+
+                        for node in &mut manual_nodes {
+                            let mut dirty = false;
+                            if !node.enabled {
+                                node.enabled = true;
+                                dirty = true;
+                            }
+                            if node.local_hop != desired_hop {
+                                node.local_hop = desired_hop.clone();
+                                dirty = true;
+                            }
+                            if dirty {
+                                st.upsert_proxy(node)?;
+                            }
+                        }
+
+                        let accounts = st.list_accounts()?;
+                        let mut assigned = 0usize;
+                        for (idx, mut acc) in accounts
+                            .into_iter()
+                            .filter(|a| !a.disabled)
+                            .enumerate()
+                        {
+                            let target = &manual_nodes[idx % manual_nodes.len()];
+                            acc.bound_proxy_id = Some(target.id.clone());
+                            st.upsert_account(&acc)?;
+                            assigned += 1;
+                        }
+                        if assigned == 0 {
+                            anyhow::bail!("没有可分配的启用账号");
+                        }
+
+                        let mut cleaned_name: Option<String> = None;
+                        if let Some(cid) = cleanup_redundant_mihomo_proxy_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Ok(Some(old_node)) = st.get_proxy(cid) {
+                                let still_used = st
+                                    .list_accounts()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|a| a.bound_proxy_id.as_deref() == Some(cid));
+                                if old_node.is_mihomo() && !still_used {
+                                    let _ = st.delete_proxy(cid);
+                                    cleaned_name = Some(old_node.name);
+                                }
+                            }
+                        }
+
+                        br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+                            .await;
+                        if cleaned_name.is_some() || settings_changed {
+                            let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                        }
+                        if let Ok(proxies) = st.list_proxies() {
+                            let _ = br.sync_nodes(&proxies).await;
+                            br.refresh_ide_route_from_nodes(&proxies).await;
+                        }
+                        let _ = sync_ide_route_to_active_account(&st, &br).await;
+                        if settings_changed {
+                            pt.broadcast_settings(st.data_dir(), &settings).await;
+                        }
+
+                        let clean_note = cleaned_name
+                            .map(|n| format!("，并已将重复中转「{n}」移出账号出口"))
+                            .unwrap_or_default();
+                        Ok(format!(
+                            "已将 {assigned} 个启用账号均匀分配至 {} 个家宽节点，:18921 路由已即时生效{clean_note}",
+                            manual_nodes.len()
+                        ))
+                    }
+                    .await;
+
+                    match res {
+                        Ok(msg) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::CheckAppUpdate { manual } => {
+                let st = store.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    let fallback_ports = collect_active_update_proxy_ports(&st, &settings);
+                    match check_for_update(&settings, &fallback_ports).await {
+                        Ok(info) => {
+                            if manual && !info.has_update {
+                                let _ = tx
+                                    .send(BackendEvent::ToastOk(format!(
+                                        "当前已是最新版本 v{} ({})",
+                                        info.current_version, info.current_build_id
+                                    )))
+                                    .await;
+                            }
+                            let _ = tx
+                                .send(BackendEvent::UpdateChecked(Ok(info), manual))
+                                .await;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if manual {
+                                let _ = tx
+                                    .send(BackendEvent::ToastErr(format!("检查更新失败: {msg}")))
+                                    .await;
+                            }
+                            let _ = tx
+                                .send(BackendEvent::UpdateChecked(Err(msg), manual))
+                                .await;
+                        }
+                    }
+                });
+            }
+            BackendCmd::DownloadAndInstallUpdate(info) => {
+                if app_updating.swap(true, Ordering::SeqCst) {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk("更新安装包已在后台下载中…".into()))
+                        .await;
+                    continue;
+                }
+                let st = store.clone();
+                let tx = evt_tx.clone();
+                let flag = app_updating.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    let fallback_ports = collect_active_update_proxy_ports(&st, &settings);
+                    let tx_prog = tx.clone();
+                    let res = download_update_installer(
+                        st.data_dir(),
+                        &info,
+                        &settings,
+                        &fallback_ports,
+                        move |prog| {
+                            let _ = tx_prog.try_send(BackendEvent::UpdateProgress(prog));
+                        },
+                    )
+                    .await;
+
+                    match res {
+                        Ok(installer_path) => match launch_installer_for_self_update(&installer_path)
+                        {
+                            Ok(()) => {
+                                let _ = tx
+                                    .send(BackendEvent::ToastOk(
+                                        "安装包已验签并启动，正在原目录平滑升级并重启…".into(),
+                                    ))
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                let _ = tx.send(BackendEvent::RequestAppExit).await;
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let _ = tx
+                                    .send(BackendEvent::UpdateProgress(AppUpdateProgress {
+                                        active: false,
+                                        stage: "启动安装程序失败".into(),
+                                        ready_installer_path: Some(
+                                            installer_path.display().to_string(),
+                                        ),
+                                        error: Some(msg.clone()),
+                                        ..Default::default()
+                                    }))
+                                    .await;
+                                let _ = tx.send(BackendEvent::ToastErr(msg)).await;
+                            }
+                        },
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = tx
+                                .send(BackendEvent::UpdateProgress(AppUpdateProgress {
+                                    active: false,
+                                    stage: "下载或校验失败".into(),
+                                    error: Some(msg.clone()),
+                                    ..Default::default()
+                                }))
+                                .await;
+                            let _ = tx.send(BackendEvent::ToastErr(msg)).await;
+                        }
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                });
+            }
             BackendCmd::Shutdown => {
                 let _ = monitor_stop_tx.send(true);
                 pt_host.stop();
@@ -4431,6 +5179,290 @@ async fn run_backend_loop(
             }
         }
     }
+}
+
+/// 收集可用于访问更新服务器的本机备用代理端口（例如已启用的 Mihomo 节点 `:109XX`）。
+fn collect_active_update_proxy_ports(store: &Store, settings: &AppSettings) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Ok(proxies) = store.list_proxies() {
+        for p in proxies.iter().filter(|p| p.enabled && p.is_mihomo()) {
+            ports.push(p.effective_port());
+        }
+        if settings.proxy_egress_enabled {
+            for p in proxies.iter().filter(|p| p.enabled && !p.is_mihomo()).take(2) {
+                let port = p.effective_port();
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// 将指定订阅节点设为「内置全局前置 (:11899)」并闭环同步分流、手动节点跳板与内核。
+async fn apply_mihomo_hop_node_inner(
+    st: &Store,
+    br: &BridgeManager,
+    art: &Arc<AutoSwitchRuntime>,
+    pt: &PowertoolsHostHandle,
+    sub_id: &str,
+    node_name: &str,
+    enable_egress: Option<bool>,
+) -> Result<String> {
+    let Some(sub) = st.get_mihomo_subscription(sub_id)? else {
+        anyhow::bail!("未找到指定订阅");
+    };
+    let raw_list: Vec<serde_json::Value> =
+        serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
+    let exists = raw_list
+        .iter()
+        .any(|v| v.get("name").and_then(serde_json::Value::as_str) == Some(node_name));
+    if !exists {
+        anyhow::bail!("订阅「{}」中不存在节点「{node_name}」", sub.name);
+    }
+
+    let hop_addr = AppSettings::mihomo_hop_addr();
+    let mut settings = st.load_settings()?;
+    settings.mihomo_hop_sub_id = sub_id.to_string();
+    settings.mihomo_hop_node_name = node_name.to_string();
+    settings.default_local_hop = hop_addr.clone();
+    settings.ide_split_fallback = "auto".into();
+    if let Some(eg) = enable_egress {
+        settings.proxy_egress_enabled = eg;
+    }
+    st.save_settings(&settings)?;
+
+    let migrated = sync_manual_proxy_hops(st, None, Some(&hop_addr))?;
+
+    art.mihomo.sync_with_store(st, &settings, false).await?;
+    br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
+        .await;
+    if settings.proxy_egress_enabled {
+        if let Ok(proxies) = st.list_proxies() {
+            let _ = br.sync_nodes(&proxies).await;
+            br.refresh_ide_route_from_nodes(&proxies).await;
+        }
+    } else {
+        br.stop_node_bridges().await;
+    }
+    let _ = sync_ide_route_to_active_account(st, br).await;
+    pt.broadcast_settings(st.data_dir(), &settings).await;
+
+    let mode_tag = match enable_egress {
+        Some(true) => "（已切入「内置Clash-家宽落地」模式）",
+        Some(false) => "（已切入「仅走内置Clash」模式）",
+        None => "",
+    };
+    let mig_note = if migrated > 0 {
+        format!("，{migrated} 个手动节点已对齐内置前置")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "已将「{node_name}」设为全局前置 ({hop_addr}){mig_note}{mode_tag}"
+    ))
+}
+
+/// 后台 3 秒前置跳板离线自动接管守护循环（窗口最小化至托盘时同样生效）：
+/// 当外部本机前置（如 Clash :7890）连续 2 次检测离线时：
+/// 1. 已选过内置全局前置节点 -> 无缝切至内置 :11899 并同步手动节点跳板；
+/// 2. 未选过内置全局前置但有订阅与内核 -> 自动选延迟最低（或首个）节点临时兜底不断网，并弹出选节点弹窗交用户确认/改选；
+/// 3. 无订阅或无内核 -> 自动切回本机直连并清掉死跳板，防止反重力卡死无限重启。
+fn spawn_hop_failover_monitor(
+    store: Store,
+    bridge: BridgeManager,
+    auto_rt: Arc<AutoSwitchRuntime>,
+    pt_host: PowertoolsHostHandle,
+    evt_tx: Sender<BackendEvent>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut offline_streak: u8 = 0;
+        let mut last_checked_hop = String::new();
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            let Ok(settings) = store.load_settings() else {
+                continue;
+            };
+            if !settings.auto_hop_failover {
+                offline_streak = 0;
+                continue;
+            }
+            let hop_raw = settings.default_local_hop.trim().to_string();
+            if hop_raw.is_empty() || settings.is_using_mihomo_hop() {
+                offline_streak = 0;
+                last_checked_hop.clear();
+                continue;
+            }
+            if hop_raw != last_checked_hop {
+                last_checked_hop = hop_raw.clone();
+                offline_streak = 0;
+            }
+
+            let st = probe_hop_status(&hop_raw).await;
+            if st.online {
+                offline_streak = 0;
+                continue;
+            }
+
+            offline_streak = offline_streak.saturating_add(1);
+            if offline_streak < 2 {
+                continue;
+            }
+            offline_streak = 0;
+
+            // 触发自动接管：先检查是否已配置有效内置全局前置，或可从订阅自动挑一个临时顶上
+            let snap = auto_rt.mihomo.snapshot(&store, &settings).await;
+            let configured_valid = settings.has_mihomo_hop()
+                && snap.subscriptions.iter().any(|sub| {
+                    sub.id == settings.mihomo_hop_sub_id
+                        && sub
+                            .nodes
+                            .iter()
+                            .any(|n| n.name == settings.mihomo_hop_node_name)
+                });
+
+            if snap.kernel_available && configured_valid {
+                let sid = settings.mihomo_hop_sub_id.clone();
+                let nname = settings.mihomo_hop_node_name.clone();
+                if apply_mihomo_hop_node_inner(&store, &bridge, &auto_rt, &pt_host, &sid, &nname, None)
+                    .await
+                    .is_ok()
+                {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk(format!(
+                            "检测到外部前置 {hop_raw} 已关闭，已自动切换至内置全局前置「{nname}」（不断网）"
+                        )))
+                        .await;
+                    emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+                    if let Ok(s_now) = store.load_settings() {
+                        if let Some(reason) =
+                            detect_account_egress_prompt_reason(&store, &s_now, true)
+                        {
+                            let _ = evt_tx
+                                .send(BackendEvent::PromptPickAccountEgress { reason })
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 未选过前置但有订阅与内核：先自动选延迟最低（或首个）节点顶上，再弹选节点窗口让用户确认/改选
+            if snap.kernel_available {
+                let best_node = snap
+                    .subscriptions
+                    .iter()
+                    .flat_map(|s| s.nodes.iter())
+                    .min_by_key(|n| n.delay_ms.unwrap_or(u64::MAX))
+                    .map(|n| (n.sub_id.clone(), n.name.clone()));
+
+                if let Some((best_sid, best_name)) = best_node {
+                    if apply_mihomo_hop_node_inner(
+                        &store, &bridge, &auto_rt, &pt_host, &best_sid, &best_name, None,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        let reason = format!(
+                            "检测到外部前置 {hop_raw} 已关闭，已自动切至「{best_name}」保底不断网；你可在此直接改选其他全局前置节点："
+                        );
+                        let _ = evt_tx
+                            .send(BackendEvent::ToastOk(format!(
+                                "检测到 {hop_raw} 离线，已自动启用内置前置「{best_name}」接管"
+                            )))
+                            .await;
+                        let _ = evt_tx
+                            .send(BackendEvent::PromptPickMihomoHop {
+                                reason,
+                                enable_egress_after_pick: None,
+                            })
+                            .await;
+                        emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+                        continue;
+                    }
+                }
+            }
+
+            // 无订阅或无法启动内置内核：安全回退至本机直连并清掉死跳板
+            let mut next = settings.clone();
+            next.default_local_hop.clear();
+            next.ide_split_fallback = "direct".into();
+            if store.save_settings(&next).is_ok() {
+                let cleared = sync_manual_proxy_hops(&store, None, None).unwrap_or(0);
+                bridge
+                    .set_ide_split_policy(IdeSplitPolicy::from_settings(&next))
+                    .await;
+                if next.proxy_egress_enabled {
+                    if let Ok(proxies) = store.list_proxies() {
+                        let _ = bridge.sync_nodes(&proxies).await;
+                        bridge.refresh_ide_route_from_nodes(&proxies).await;
+                    }
+                }
+                let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                pt_host.broadcast_settings(store.data_dir(), &next).await;
+                let extra = if cleared > 0 {
+                    format!("并清空 {cleared} 个手动节点死跳板")
+                } else {
+                    String::new()
+                };
+                let _ = evt_tx
+                    .send(BackendEvent::ToastOk(format!(
+                        "检测到外部前置 {hop_raw} 已关闭，已自动切回本机直连{extra}"
+                    )))
+                    .await;
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+        }
+    });
+}
+
+/// 启动后延迟 15 秒静默检查新版本（仅在有新版本时推送前端显示顶栏提醒，绝不打扰日常使用）。
+fn spawn_startup_update_check(
+    store: Store,
+    evt_tx: Sender<BackendEvent>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+        if *stop_rx.borrow() {
+            return;
+        }
+        let Ok(settings) = store.load_settings() else {
+            return;
+        };
+        if !settings.auto_check_update {
+            return;
+        }
+        let fallback_ports = collect_active_update_proxy_ports(&store, &settings);
+        if let Ok(info) = check_for_update(&settings, &fallback_ports).await {
+            if info.has_update {
+                let _ = evt_tx
+                    .send(BackendEvent::UpdateChecked(Ok(info), false))
+                    .await;
+            }
+        }
+    });
 }
 
 /// 同步更新非 Mihomo 手动节点的 `local_hop`：
@@ -5461,6 +6493,124 @@ async fn run_oauth_task(
     }
 }
 
+/// 解析当前应被改绑的活跃账号（优先显式 account_id，其次系统 Keyring 当前登录账号，兜底首个启用账号）。
+fn resolve_active_account_for_egress(
+    store: &Store,
+    settings: &AppSettings,
+    accounts: &[AccountRecord],
+    explicit_account_id: Option<&str>,
+) -> Option<AccountRecord> {
+    if let Some(aid) = explicit_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(acc) = accounts.iter().find(|a| a.id == aid) {
+            return Some(acc.clone());
+        }
+    }
+    let (active_email, _) =
+        crate::core::switcher::detect_active_system_state_with_store(Some(store), settings);
+    if let Some(email) = active_email {
+        if let Some(acc) = accounts
+            .iter()
+            .find(|a| !a.disabled && a.email.eq_ignore_ascii_case(&email))
+        {
+            return Some(acc.clone());
+        }
+    }
+    accounts.iter().find(|a| !a.disabled).cloned()
+}
+
+/// 纯函数判断是否需要主动弹出「选择账号出口节点」窗口（绝不在已绑定正常家宽时多余打扰）：
+/// - `strict_only_broken = true`：仅在未绑出口或绑定节点停用/送中（会导致断网）时提示；
+/// - `strict_only_broken = false`：额外检测「当前账号绑的是订阅中转节点或与全局前置同名，而池中有可用手动家宽」。
+fn evaluate_account_egress_prompt(
+    settings: &AppSettings,
+    active_acc: Option<&AccountRecord>,
+    proxies: &[ProxyNode],
+    strict_only_broken: bool,
+) -> Option<String> {
+    if !settings.proxy_egress_enabled {
+        return None;
+    }
+    let acc = active_acc?;
+    if acc.disabled {
+        return None;
+    }
+    let healthy_any = proxies.iter().any(|p| p.hk_redirected != Some(true));
+    if !healthy_any {
+        return None;
+    }
+
+    let bound = acc
+        .bound_proxy_id
+        .as_deref()
+        .and_then(|pid| proxies.iter().find(|p| p.id == pid));
+
+    match bound {
+        None => Some(format!(
+            "当前账号 {} 尚未绑定出口节点，请直接选择要走的代理节点：",
+            acc.email
+        )),
+        Some(p) if !p.enabled || p.hk_redirected == Some(true) => {
+            let has_other = proxies
+                .iter()
+                .any(|cand| cand.id != p.id && cand.hk_redirected != Some(true));
+            if has_other {
+                Some(format!(
+                    "当前账号绑定的出口「{}」已停用或送中，请改选其他可用节点：",
+                    p.name
+                ))
+            } else {
+                None
+            }
+        }
+        Some(p) => {
+            if strict_only_broken {
+                return None;
+            }
+            let same_as_hop = settings.has_mihomo_hop()
+                && !settings.mihomo_hop_node_name.trim().is_empty()
+                && p.name.trim() == settings.mihomo_hop_node_name.trim();
+            if p.is_mihomo() || same_as_hop {
+                let manual_count = proxies
+                    .iter()
+                    .filter(|cand| {
+                        cand.id != p.id
+                            && !cand.is_mihomo()
+                            && cand.hk_redirected != Some(true)
+                    })
+                    .count();
+                if manual_count > 0 {
+                    if same_as_hop {
+                        return Some(format!(
+                            "当前账号绑定的是「{}」（与全局前置重复，未走家宽），可直接切换至你的 {manual_count} 个家宽节点：",
+                            p.name
+                        ));
+                    }
+                    return Some(format!(
+                        "当前账号走的是订阅节点「{}」，代理池中有 {manual_count} 个手动家宽节点可直接切换：",
+                        p.name
+                    ));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// 读取当前持久化状态并判断是否需要弹窗引导切换账号出口。
+fn detect_account_egress_prompt_reason(
+    store: &Store,
+    settings: &AppSettings,
+    strict_only_broken: bool,
+) -> Option<String> {
+    if !settings.proxy_egress_enabled {
+        return None;
+    }
+    let proxies = store.list_proxies().ok()?;
+    let accounts = store.list_accounts().ok()?;
+    let active_acc = resolve_active_account_for_egress(store, settings, &accounts, None);
+    evaluate_account_egress_prompt(settings, active_acc.as_ref(), &proxies, strict_only_broken)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5539,5 +6689,84 @@ mod tests {
             r#"{"args":["C:\\work"]}"#,
         );
         assert!(validate_control_request(&r_ok, 18920, tok, true).is_ok());
+    }
+
+    fn mk_proxy_for_egress_test(id: &str, name: &str, port: u16, source: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.into(),
+            name: name.into(),
+            local_port: port,
+            upstream_url: "socks5://127.0.0.1:1".into(),
+            local_hop: None,
+            prefer_ipv6_local_dns: false,
+            nature: String::new(),
+            enabled: true,
+            bridge_mode: BridgeMode::Managed,
+            external_port: None,
+            country_code: None,
+            isp: None,
+            external_relay: None,
+            source: source.into(),
+            last_egress_ip: None,
+            last_latency_ms: None,
+            hk_redirected: Some(false),
+            last_checked_at: None,
+            last_error: None,
+            notes: String::new(),
+        }
+    }
+
+    fn mk_acc_for_egress_test(bound_proxy_id: Option<&str>) -> AccountRecord {
+        AccountRecord {
+            id: "acc-1".into(),
+            email: "demo@gmail.com".into(),
+            name: None,
+            token: OAuthToken::default(),
+            bound_proxy_id: bound_proxy_id.map(str::to_string),
+            browser_profile_dir: None,
+            device_profile: DeviceProfile::generate(),
+            quota: None,
+            disabled: false,
+            disabled_reason: None,
+            created_at: 0,
+            last_used_at: None,
+            notes: String::new(),
+            cli_alias: String::new(),
+        }
+    }
+
+    #[test]
+    fn account_egress_prompt_triggers_when_bound_to_hop_duplicate_or_unbound_and_stays_quiet_on_manual() {
+        let mut settings = AppSettings::default();
+        settings.proxy_egress_enabled = true;
+        settings.mihomo_hop_sub_id = "sub-1".into();
+        settings.mihomo_hop_node_name = "JP-软银".into();
+
+        let proxies = vec![
+            mk_proxy_for_egress_test("p-manual", "日本动态家宽", 10902, "manual"),
+            mk_proxy_for_egress_test("p-mihomo", "JP-软银", 10904, "mihomo:sub-1:JP-软银"),
+        ];
+
+        // 1. 当前账号绑的是与全局前置同名的订阅节点，且池中有手动家宽 -> 应弹窗引导切家宽
+        let acc_sub = mk_acc_for_egress_test(Some("p-mihomo"));
+        let msg = evaluate_account_egress_prompt(&settings, Some(&acc_sub), &proxies, false)
+            .expect("should prompt when bound to duplicate hop node");
+        assert!(msg.contains("与全局前置重复"));
+
+        // 后台静默接管模式（strict_only_broken=true）不应在已有可用节点时打扰
+        assert!(evaluate_account_egress_prompt(&settings, Some(&acc_sub), &proxies, true).is_none());
+
+        // 2. 当前账号未绑定出口 -> 无论主动还是后台均应弹窗
+        let acc_unbound = mk_acc_for_egress_test(None);
+        assert!(evaluate_account_egress_prompt(&settings, Some(&acc_unbound), &proxies, false).is_some());
+        assert!(evaluate_account_egress_prompt(&settings, Some(&acc_unbound), &proxies, true).is_some());
+
+        // 3. 当前账号已绑定正常手动家宽 -> 绝不多余弹窗
+        let acc_manual = mk_acc_for_egress_test(Some("p-manual"));
+        assert!(evaluate_account_egress_prompt(&settings, Some(&acc_manual), &proxies, false).is_none());
+
+        // 4. 出口总开关关闭时 -> 不弹窗
+        settings.proxy_egress_enabled = false;
+        assert!(evaluate_account_egress_prompt(&settings, Some(&acc_sub), &proxies, false).is_none());
     }
 }

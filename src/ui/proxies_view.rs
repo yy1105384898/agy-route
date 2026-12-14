@@ -1066,13 +1066,16 @@ fn render_bridge_card(
     let latency_opt = p.last_latency_ms;
     let upstream_masked = p.masked_upstream();
 
-    // 仅在跳板与全局默认不同时显示差异标签，避免每张卡片重复刷屏同一个默认跳板
+    // 仅在跳板与全局默认不同时显示差异标签，并提供一键对齐按钮消除隐形跳板冲突
     let default_hop = ws.settings.default_local_hop.trim();
     let node_hop = p.local_hop.as_deref().unwrap_or("").trim();
+    let hop_mismatch = !p.is_mihomo()
+        && p.source != "local_proxy"
+        && !node_hop.eq_ignore_ascii_case(default_hop);
     let hop_diff_tag = if node_hop.is_empty() && !default_hop.is_empty() {
-        Some("直连".to_string())
+        Some("当前节点: 直连（未走全局前置）".to_string())
     } else if !node_hop.is_empty() && !node_hop.eq_ignore_ascii_case(default_hop) {
-        Some(format!("跳板 {node_hop}"))
+        Some(format!("当前节点跳板: {node_hop}（与全局不一致）"))
     } else {
         None
     };
@@ -1297,6 +1300,78 @@ fn render_bridge_card(
         // 按需展开的全部已绑账号清单（点击绑定胶囊触发）
         .when(expanded, |el| {
             el.child(render_expanded_occupants(ws, &p.id, &occupants, this, palette))
+        })
+        // 节点跳板与当前全局前置不一致时，直接亮出醒目警告与一键对齐按钮
+        .when(hop_mismatch, |el| {
+            let pid_align = p.id.clone();
+            let this_align = this.clone();
+            let target_desc = if default_hop.is_empty() {
+                "直连".to_string()
+            } else {
+                default_hop.to_string()
+            };
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded_lg()
+                    .bg(palette.warn_tint)
+                    .border_1()
+                    .border_color(palette.status_warn.opacity(0.4))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().flex_shrink_0().child(lucide_icon(
+                                CatalogIcon::CircleAlert,
+                                11.,
+                                palette.accent_amber,
+                            )))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(palette.text_primary)
+                                    .child(format!(
+                                        "跳板未对齐：当前为「{}」",
+                                        if node_hop.is_empty() { "直连" } else { node_hop }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("px-align-hop-{}", p.id)))
+                            .flex_shrink_0()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_md()
+                            .bg(palette.card_solid_bg)
+                            .border_1()
+                            .border_color(palette.border_strong)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.subtle_bg))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .on_click(move |_, _, cx| {
+                                let pid_c = pid_align.clone();
+                                let _ = this_align.update(cx, |w, _| {
+                                    w.send_cmd(BackendCmd::AlignProxyHopToGlobal {
+                                        proxy_id: pid_c,
+                                    });
+                                });
+                            })
+                            .child(format!("对齐为 {target_desc}")),
+                    ),
+            )
         })
         // 备注/异常提示
         .when(!p.notes.is_empty(), |el| {

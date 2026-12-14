@@ -1026,6 +1026,208 @@ pub fn render_settings(
                             Input::new(&ws.settings_form.switch_cooldown_minutes),
                         ))),
                 )
+                .child({
+                    let this_auto_upd = this.clone();
+                    let this_check_upd = this.clone();
+                    let this_open_upd = this.clone();
+                    let this_reset_feed = this.clone();
+                    let this_save_feed = this.clone();
+                    let cur_ver = env!("CARGO_PKG_VERSION");
+                    let cur_build = crate::core::models::APP_BUILD_ID;
+                    let has_new = ws.update_info.as_ref().is_some_and(|u| u.has_update);
+
+                    card_shell()
+                        .child(section_header(CatalogIcon::RefreshCw, "软件联网更新"))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded_xl()
+                                .bg(palette.muted_surface_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(format!(
+                                                    "当前版本 v{cur_ver} (build {cur_build})"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child(match ws.update_info.as_ref() {
+                                                    Some(u) if u.has_update => format!(
+                                                        "发现新版本 v{} ({})，支持 SHA-256 验签与原目录平滑升级",
+                                                        u.latest_version, u.latest_tag
+                                                    ),
+                                                    Some(u) => format!(
+                                                        "已是最新版本（来源：{}）",
+                                                        u.source_label
+                                                    ),
+                                                    None => "支持 GitHub Releases 与任意自建静态服务器 latest.json 双源更新".into(),
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .when(has_new, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-settings-open-update")
+                                                    .px(px(11.))
+                                                    .py(px(6.))
+                                                    .rounded_lg()
+                                                    .bg(palette.primary_bg)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.primary_fg)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = this_open_upd.update(cx, |w, cx| {
+                                                            w.open_update_modal(cx);
+                                                        });
+                                                    })
+                                                    .child("查看并升级"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("btn-settings-check-update")
+                                                .px(px(11.))
+                                                .py(px(6.))
+                                                .rounded_lg()
+                                                .bg(palette.card_solid_bg)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.subtle_bg))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = this_check_upd.update(cx, |w, cx| {
+                                                        w.trigger_check_update(true, cx);
+                                                    });
+                                                })
+                                                .child(if ws.update_checking {
+                                                    "检查中…"
+                                                } else {
+                                                    "立即检查更新"
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            setting_row_base("toggle-auto-check-update")
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_auto_upd.update(cx, |w, cx| {
+                                        w.settings.auto_check_update = !w.settings.auto_check_update;
+                                        w.send_cmd(BackendCmd::SaveSettings(w.settings.clone()));
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child("启动时自动静默检查更新"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("启动 15 秒后在后台检测，仅在发现新版本时于顶栏轻提示"),
+                                        ),
+                                )
+                                .child(toggle_switch(ws.settings.auto_check_update, palette)),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(field(
+                                    "更新源地址（默认 GitHub Releases，或填自建服务器 https://域名/latest.json）",
+                                    Input::new(&ws.settings_form.update_feed_url),
+                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(7.))
+                                        .child(
+                                            div()
+                                                .id("btn-reset-update-feed")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded_lg()
+                                                .bg(palette.card_solid_bg)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.subtle_bg))
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_secondary)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = this_reset_feed.update(cx, |w, cx| {
+                                                        let def = crate::core::models::DEFAULT_UPDATE_FEED_URL.to_string();
+                                                        w.settings.update_feed_url = def.clone();
+                                                        w.settings_form.update_feed_url.update(cx, |st, cx| {
+                                                            st.set_value(def, window, cx);
+                                                        });
+                                                        w.send_cmd(BackendCmd::SaveSettings(w.settings.clone()));
+                                                        w.set_toast(ToastKind::Ok, "已恢复默认 GitHub 更新源");
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child("恢复默认 GitHub"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-save-update-feed")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded_lg()
+                                                .bg(palette.primary_bg)
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.9))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_fg)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = this_save_feed.update(cx, |w, cx| {
+                                                        w.submit_settings(cx);
+                                                    });
+                                                })
+                                                .child("保存更新源"),
+                                        ),
+                                ),
+                        )
+                })
                 .into_any_element()
         }
         SettingsSection::Proxy => {

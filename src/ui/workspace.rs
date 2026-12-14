@@ -25,14 +25,18 @@ use crate::core::acp_config::AcpConfigStatus;
 use crate::core::gemini_bridge::GeminiBridgeSnapshot;
 use crate::core::mcp_config::McpConfigStatus;
 use crate::core::models::{
-    AccountRecord, AcpLiveSessionSnapshot, AcpSelfTestReport, AppSettings, BRIDGE_PORT_MAX,
-    BRIDGE_PORT_MIN, BridgeMode, BrowserRegistrySummary, CamoufoxStatus, CliShimStatus, HopStatus,
-    MihomoStatusSnapshot, ProxyNode, SwitchEvent, SwitchTarget,
+    AccountRecord, AcpLiveSessionSnapshot, AcpSelfTestReport, AppSettings, AppUpdateInfo,
+    AppUpdateProgress, BRIDGE_PORT_MAX, BRIDGE_PORT_MIN, BridgeMode, BrowserRegistrySummary,
+    CamoufoxStatus, CliShimStatus, HopStatus, MihomoStatusSnapshot, ProxyNode, SwitchEvent,
+    SwitchTarget,
 };
 use crate::core::privacy;
 use crate::core::process::{IdeRuntimeStatus, open_url_in_browser};
 use crate::core::switcher::SwitchOptions;
-use crate::daemon::{BackendCmd, BackendEvent, BackendHandle, FullStateSnapshot};
+use crate::daemon::{
+    AccountEgressRebindScope, BackendCmd, BackendEvent, BackendHandle, FullStateSnapshot,
+    NetworkPresetKind,
+};
 use crate::ui::assets::{CatalogIcon, lucide_icon};
 use crate::ui::palette::Palette;
 use crate::ui::tray::{self, TrayAction};
@@ -289,6 +293,25 @@ pub struct MihomoDialerModalState {
     pub _search_sub: Subscription,
 }
 
+/// 居中弹窗：搜索并选择 1 个订阅节点作为「全局前置 (:11899)」替代本机 Clash。
+pub struct MihomoHopPickerModalState {
+    pub reason: Option<String>,
+    pub enable_egress_after_pick: Option<bool>,
+    pub search_input: Entity<InputState>,
+    pub search_query: String,
+    pub _search_sub: Subscription,
+}
+
+/// 居中弹窗：选择并切换当前/同源/全部账号的代理出口节点（手动家宽优先，支持一键均分与顺手清理重复中转）。
+pub struct AccountEgressPickerModalState {
+    pub reason: Option<String>,
+    pub scope: AccountEgressRebindScope,
+    pub cleanup_redundant_mihomo: bool,
+    pub search_input: Entity<InputState>,
+    pub search_query: String,
+    pub _search_sub: Subscription,
+}
+
 pub struct AccountManageModalState {
     pub account_id: String,
     pub notes_input: Entity<InputState>,
@@ -340,6 +363,7 @@ pub struct SettingsFormState {
     pub switch_cooldown_minutes: Entity<InputState>,
     pub ide_router_port: Entity<InputState>,
     pub auto_switch_cooldown_secs: Entity<InputState>,
+    pub update_feed_url: Entity<InputState>,
 }
 
 pub struct OnboardingModalState {
@@ -437,6 +461,12 @@ pub struct Workspace {
     pub export_modal: Option<ExportModalState>,
     pub mihomo_sub_modal: Option<MihomoSubModalState>,
     pub mihomo_dialer_modal: Option<MihomoDialerModalState>,
+    pub mihomo_hop_picker_modal: Option<MihomoHopPickerModalState>,
+    pub account_egress_picker_modal: Option<AccountEgressPickerModalState>,
+    pub update_info: Option<AppUpdateInfo>,
+    pub update_checking: bool,
+    pub update_progress: Option<AppUpdateProgress>,
+    pub update_modal_open: bool,
     pub proxy_modal: Option<ProxyModalState>,
     pub settings_form: SettingsFormState,
     pub toast: Option<Toast>,
@@ -600,6 +630,12 @@ impl Workspace {
             export_modal: None,
             mihomo_sub_modal: None,
             mihomo_dialer_modal: None,
+            mihomo_hop_picker_modal: None,
+            account_egress_picker_modal: None,
+            update_info: None,
+            update_checking: false,
+            update_progress: None,
+            update_modal_open: false,
             proxy_modal: None,
             settings_form,
             toast: None,
@@ -711,6 +747,11 @@ impl Workspace {
                 InputState::new(window, cx)
                     .placeholder("120")
                     .default_value(s.auto_switch_cooldown_secs.to_string())
+            }),
+            update_feed_url: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(crate::core::models::DEFAULT_UPDATE_FEED_URL)
+                    .default_value(s.update_feed_url.clone())
             }),
         }
     }
@@ -955,6 +996,37 @@ impl Workspace {
             }
             BackendEvent::ShowMainWindow => {
                 tray::show_window(window, cx);
+            }
+            BackendEvent::PromptPickMihomoHop {
+                reason,
+                enable_egress_after_pick,
+            } => {
+                self.open_mihomo_hop_picker_modal(
+                    Some(reason),
+                    enable_egress_after_pick,
+                    window,
+                    cx,
+                );
+            }
+            BackendEvent::PromptPickAccountEgress { reason } => {
+                self.open_account_egress_picker_modal(Some(reason), window, cx);
+            }
+            BackendEvent::UpdateChecked(res, manual) => {
+                self.update_checking = false;
+                if let Ok(info) = res {
+                    let has_new = info.has_update;
+                    self.update_info = Some(info);
+                    if manual && has_new {
+                        self.update_modal_open = true;
+                    }
+                }
+            }
+            BackendEvent::UpdateProgress(prog) => {
+                self.update_progress = Some(prog);
+            }
+            BackendEvent::RequestAppExit => {
+                self.send_cmd(BackendCmd::Shutdown);
+                cx.quit();
             }
         }
         cx.notify();
@@ -2067,6 +2139,21 @@ impl Workspace {
             cx.notify();
             return true;
         }
+        if self.update_modal_open {
+            self.update_modal_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.mihomo_hop_picker_modal.is_some() {
+            self.mihomo_hop_picker_modal = None;
+            cx.notify();
+            return true;
+        }
+        if self.account_egress_picker_modal.is_some() {
+            self.account_egress_picker_modal = None;
+            cx.notify();
+            return true;
+        }
         if self.mihomo_dialer_modal.is_some() {
             self.mihomo_dialer_modal = None;
             cx.notify();
@@ -2221,6 +2308,192 @@ impl Workspace {
             node_name,
             dialer,
         });
+        cx.notify();
+    }
+
+    pub fn open_mihomo_hop_picker_modal(
+        &mut self,
+        reason: Option<String>,
+        enable_egress_after_pick: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索订阅节点（名称 / 地区 / 协议 / 订阅名）")
+        });
+        let _search_sub =
+            cx.subscribe(&search_input, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ref mut pm) = this.mihomo_hop_picker_modal {
+                        pm.search_query = state.read(cx).value().trim().to_ascii_lowercase();
+                        cx.notify();
+                    }
+                }
+            });
+        self.mihomo_hop_picker_modal = Some(MihomoHopPickerModalState {
+            reason,
+            enable_egress_after_pick,
+            search_input,
+            search_query: String::new(),
+            _search_sub,
+        });
+        cx.notify();
+    }
+
+    pub fn close_mihomo_hop_picker_modal(&mut self, cx: &mut Context<Self>) {
+        self.mihomo_hop_picker_modal = None;
+        cx.notify();
+    }
+
+    pub fn pick_mihomo_hop_from_modal(
+        &mut self,
+        sub_id: String,
+        node_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let enable_egress = self
+            .mihomo_hop_picker_modal
+            .as_ref()
+            .and_then(|m| m.enable_egress_after_pick);
+        self.mihomo_hop_picker_modal = None;
+        self.send_cmd(BackendCmd::SetMihomoHopNodeAndApply {
+            sub_id,
+            node_name,
+            enable_egress,
+        });
+        cx.notify();
+    }
+
+    /// 查找当前活跃账号（与后端路由同步逻辑保持一致：IDE 路由器 -> Keyring 邮箱 -> 首个启用账号）。
+    pub fn active_account_for_egress_picker(&self) -> Option<&AccountRecord> {
+        if let Some(ref aid) = self.ide_router.account_id {
+            if let Some(acc) = self.accounts.iter().find(|a| a.id == *aid && !a.disabled) {
+                return Some(acc);
+            }
+        }
+        if let Some(ref email) = self.active_keyring_email {
+            if let Some(acc) = self
+                .accounts
+                .iter()
+                .find(|a| !a.disabled && a.email.eq_ignore_ascii_case(email))
+            {
+                return Some(acc);
+            }
+        }
+        self.accounts.iter().find(|a| !a.disabled)
+    }
+
+    /// 检测当前活跃账号是否正绑在「与全局前置同名的订阅中转出口」上，若如此返回其 ProxyNode.id。
+    pub fn redundant_mihomo_egress_proxy_id(&self) -> Option<String> {
+        let acc = self.active_account_for_egress_picker()?;
+        let pid = acc.bound_proxy_id.as_deref()?;
+        let proxy = self.proxies.iter().find(|p| p.id == pid)?;
+        if proxy.is_mihomo()
+            && self.settings.has_mihomo_hop()
+            && proxy.name.trim() == self.settings.mihomo_hop_node_name.trim()
+        {
+            return Some(proxy.id.clone());
+        }
+        None
+    }
+
+    pub fn open_account_egress_picker_modal(
+        &mut self,
+        reason: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索出口节点（名称 / 端口 / 地区 / 出口 IP）")
+        });
+        let _search_sub =
+            cx.subscribe(&search_input, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ref mut pm) = this.account_egress_picker_modal {
+                        pm.search_query = state.read(cx).value().trim().to_ascii_lowercase();
+                        cx.notify();
+                    }
+                }
+            });
+        let has_redundant_mihomo = self.redundant_mihomo_egress_proxy_id().is_some();
+        self.account_egress_picker_modal = Some(AccountEgressPickerModalState {
+            reason,
+            scope: AccountEgressRebindScope::ActiveOnly,
+            cleanup_redundant_mihomo: has_redundant_mihomo,
+            search_input,
+            search_query: String::new(),
+            _search_sub,
+        });
+        cx.notify();
+    }
+
+    pub fn close_account_egress_picker_modal(&mut self, cx: &mut Context<Self>) {
+        self.account_egress_picker_modal = None;
+        cx.notify();
+    }
+
+    pub fn pick_account_egress_from_modal(
+        &mut self,
+        target_proxy_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (scope, cleanup) = self
+            .account_egress_picker_modal
+            .as_ref()
+            .map(|m| (m.scope, m.cleanup_redundant_mihomo))
+            .unwrap_or((AccountEgressRebindScope::ActiveOnly, false));
+        let account_id = self
+            .active_account_for_egress_picker()
+            .map(|a| a.id.clone());
+        let cleanup_id = if cleanup {
+            self.redundant_mihomo_egress_proxy_id()
+        } else {
+            None
+        };
+        self.account_egress_picker_modal = None;
+        self.send_cmd(BackendCmd::RebindAccountEgress {
+            account_id,
+            target_proxy_id,
+            scope,
+            cleanup_redundant_mihomo_proxy_id: cleanup_id,
+        });
+        cx.notify();
+    }
+
+    pub fn distribute_accounts_to_manual_from_modal(&mut self, cx: &mut Context<Self>) {
+        let cleanup = self
+            .account_egress_picker_modal
+            .as_ref()
+            .is_some_and(|m| m.cleanup_redundant_mihomo);
+        let cleanup_id = if cleanup {
+            self.redundant_mihomo_egress_proxy_id()
+        } else {
+            None
+        };
+        self.account_egress_picker_modal = None;
+        self.send_cmd(BackendCmd::DistributeAccountsAcrossManualProxies {
+            cleanup_redundant_mihomo_proxy_id: cleanup_id,
+        });
+        cx.notify();
+    }
+
+    pub fn open_update_modal(&mut self, cx: &mut Context<Self>) {
+        self.update_modal_open = true;
+        cx.notify();
+    }
+
+    pub fn close_update_modal(&mut self, cx: &mut Context<Self>) {
+        self.update_modal_open = false;
+        cx.notify();
+    }
+
+    pub fn trigger_check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.send_cmd(BackendCmd::CheckAppUpdate { manual });
         cx.notify();
     }
 
@@ -2543,6 +2816,18 @@ impl Workspace {
         {
             next.auto_switch_cooldown_secs = acs.max(30);
         }
+        let raw_feed = self
+            .settings_form
+            .update_feed_url
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        next.update_feed_url = if raw_feed.is_empty() {
+            crate::core::models::DEFAULT_UPDATE_FEED_URL.to_string()
+        } else {
+            raw_feed
+        };
         self.settings = next.clone();
         self.send_cmd(BackendCmd::SaveSettings(next));
         cx.notify();
@@ -2922,6 +3207,39 @@ impl Workspace {
                 .child(top_route_label),
         );
 
+        // 发现新版本时，顶栏优雅展示可点击的升级提醒胶囊
+        if let Some(ref info) = self.update_info {
+            if info.has_update {
+                let this_upd = this.clone();
+                let ver_label = format!("更新 v{}", info.latest_version);
+                right = right.child(
+                    h_flex()
+                        .id("top-update-pill")
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(28.))
+                        .px(px(9.))
+                        .rounded_full()
+                        .bg(palette.ok_tint)
+                        .border_1()
+                        .border_color(palette.status_ok.opacity(0.45))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.status_ok)
+                        .on_click(move |_, _, cx| {
+                            let _ = this_upd.update(cx, |w, cx| {
+                                w.open_update_modal(cx);
+                            });
+                        })
+                        .child(lucide_icon(CatalogIcon::Download, 11.5, palette.status_ok))
+                        .child(ver_label),
+                );
+            }
+        }
+
         // 右置图标 1：账号一键遮蔽（隐私模式，Ctrl/Cmd+Shift+M）
         right = right.child(
             round_icon_btn_base(privacy_masked, palette)
@@ -3176,25 +3494,29 @@ impl Render for Workspace {
                     })
                     .on_click(move |_, window, cx| {
                         let _ = this_hop_mihomo.update(cx, |w, cx| {
-                            if w.settings.has_mihomo_hop() {
+                            if w.settings.has_mihomo_hop() && !w.settings.is_using_mihomo_hop() {
                                 w.send_cmd(BackendCmd::SwitchLocalHopMode {
                                     addr: AppSettings::mihomo_hop_addr(),
                                     sync_manual_nodes: true,
                                 });
                             } else {
-                                w.switch_tab(NavTab::Mihomo, window, cx);
-                                w.set_toast(
-                                    ToastKind::Ok,
-                                    "请在订阅节点列表中对任意节点点「设为前置」，即可替代本机 Clash",
+                                w.open_mihomo_hop_picker_modal(
+                                    Some("选择 1 个订阅节点作为内置全局前置（替代本机 Clash）：".into()),
+                                    None,
+                                    window,
+                                    cx,
                                 );
-                                cx.notify();
                             }
                         });
                     })
                     .child(if has_mihomo_hop {
-                        "内置"
+                        if using_mihomo_hop {
+                            "内置(换节点)"
+                        } else {
+                            "内置"
+                        }
                     } else {
-                        "内置(未选)"
+                        "内置(选节点)"
                     }),
             );
 
@@ -3249,9 +3571,374 @@ impl Render for Workspace {
                 );
             }
 
-            h_flex()
+            let preferred_external_hop = if !hop_raw.is_empty() && !using_mihomo_hop {
+                hop_raw.clone()
+            } else {
+                self.detected_local_hops
+                    .iter()
+                    .find(|c| !c.addr.eq_ignore_ascii_case(&mihomo_hop_addr))
+                    .map(|c| c.addr.clone())
+                    .unwrap_or_else(|| "127.0.0.1:7890".into())
+            };
+
+            let is_preset_mihomo = egress_enabled && using_mihomo_hop && has_mihomo_hop;
+            let is_preset_direct = egress_enabled
+                && hop_direct
+                && self.settings.ide_split_fallback.eq_ignore_ascii_case("direct");
+            let is_preset_clash = egress_enabled && !hop_direct && !using_mihomo_hop;
+            let is_preset_mihomo_only = !egress_enabled && using_mihomo_hop && has_mihomo_hop;
+            let is_preset_clash_only = !egress_enabled && !hop_direct && !using_mihomo_hop;
+
+            let active_proxy_node = self
+                .ide_router
+                .proxy_id
+                .as_deref()
+                .and_then(|pid| self.proxies.iter().find(|p| p.id == pid));
+            let egress_base_label = match (
+                self.ide_router.proxy_name.as_deref(),
+                self.ide_router.proxy_port,
+            ) {
+                (Some(nm), Some(pt)) => format!("{nm}(:{pt})"),
+                (Some(nm), None) => nm.to_string(),
+                _ => "未绑账号".into(),
+            };
+            let egress_label = match active_proxy_node {
+                Some(p) if !p.is_mihomo() => match p
+                    .local_hop
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(h) if h.eq_ignore_ascii_case(&mihomo_hop_addr) => {
+                        format!(
+                            "内置(:{})→{egress_base_label}",
+                            crate::core::models::MIHOMO_HOP_PORT
+                        )
+                    }
+                    Some(h) => {
+                        let short_h = h
+                            .rsplit_once(':')
+                            .map(|(_, pt)| format!(":{pt}"))
+                            .unwrap_or_else(|| h.to_string());
+                        format!("{short_h}→{egress_base_label}")
+                    }
+                    None => egress_base_label,
+                },
+                _ => egress_base_label,
+            };
+            let hop_dest_label = if hop_direct {
+                "本机直连".to_string()
+            } else if using_mihomo_hop {
+                format!("内置前置(:{})", crate::core::models::MIHOMO_HOP_PORT)
+            } else {
+                hop_raw.clone()
+            };
+            let split_is_global = self
+                .settings
+                .ide_route_mode
+                .eq_ignore_ascii_case("global");
+            let fallback_direct = self
+                .settings
+                .ide_split_fallback
+                .eq_ignore_ascii_case("direct");
+
+            let flow_summary = if !egress_enabled {
+                format!("全部流量 → {hop_dest_label}（账号出口已关）")
+            } else if split_is_global {
+                format!("全部流量 → 账号出口 {egress_label}")
+            } else if fallback_direct || hop_direct {
+                format!("Google/AI → {egress_label} ｜ 其余 → 本机直连")
+            } else {
+                format!("Google/AI → {egress_label} ｜ 其余 → {hop_dest_label}")
+            };
+
+            let preset_btn = |id: &'static str,
+                              label: &'static str,
+                              active: bool,
+                              preset: NetworkPresetKind| {
+                let this_p = this.clone();
+                let ext_addr = preferred_external_hop.clone();
+                div()
+                    .id(id)
+                    .flex_shrink_0()
+                    .px(px(9.))
+                    .py(px(3.5))
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    })
+                    .bg(if active {
+                        palette.primary_bg
+                    } else {
+                        palette.card_solid_bg
+                    })
+                    .hover(|s| s.opacity(0.9))
+                    .text_size(px(11.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        palette.primary_fg
+                    } else {
+                        palette.text_secondary
+                    })
+                    .on_click(move |_, window, cx| {
+                        let ext = ext_addr.clone();
+                        let _ = this_p.update(cx, |w, cx| {
+                            if preset == NetworkPresetKind::MihomoAllInOne
+                                && !w.settings.has_mihomo_hop()
+                            {
+                                w.open_mihomo_hop_picker_modal(
+                                    Some("请选择 1 个稳定节点作为全局前置，选完将自动开启「内置Clash-家宽落地」模式：".into()),
+                                    Some(true),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            if preset == NetworkPresetKind::MihomoOnly
+                                && !w.settings.has_mihomo_hop()
+                            {
+                                w.open_mihomo_hop_picker_modal(
+                                    Some("请选择 1 个稳定节点作为内置 Clash 前置，选完将自动进入「仅走内置Clash」模式：".into()),
+                                    Some(false),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            w.send_cmd(BackendCmd::ApplyNetworkPreset {
+                                preset,
+                                external_addr: Some(ext),
+                            });
+                        });
+                    })
+                    .child(label)
+            };
+
+            let auto_failover_on = self.settings.auto_hop_failover;
+            let this_auto_failover = this.clone();
+            let preset_bar = h_flex()
                 .w_full()
-                .flex_shrink_0()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(11.))
+                .py(px(6.5))
+                .rounded_xl()
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(if !hop_ok {
+                    palette.status_err.opacity(0.45)
+                } else {
+                    palette.border
+                })
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            h_flex()
+                                .id("net-auto-failover-toggle")
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .px(px(8.5))
+                                .py(px(3.5))
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if auto_failover_on {
+                                    palette.ok_tint
+                                } else {
+                                    palette.subtle_bg
+                                })
+                                .border_1()
+                                .border_color(if auto_failover_on {
+                                    palette.status_ok.opacity(0.45)
+                                } else {
+                                    palette.border
+                                })
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if auto_failover_on {
+                                    palette.status_ok
+                                } else {
+                                    palette.text_muted
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_auto_failover.update(cx, |w, cx| {
+                                        let next = !w.settings.auto_hop_failover;
+                                        w.settings.auto_hop_failover = next;
+                                        w.send_cmd(BackendCmd::SetAutoHopFailover(next));
+                                        cx.notify();
+                                    });
+                                })
+                                .child(status_dot(
+                                    if auto_failover_on {
+                                        palette.status_ok
+                                    } else {
+                                        palette.status_idle
+                                    },
+                                    auto_failover_on,
+                                    5.5,
+                                ))
+                                .child(if auto_failover_on {
+                                    "自动接管: 开"
+                                } else {
+                                    "自动接管: 关"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_muted)
+                                .child("场景:"),
+                        )
+                        .child(preset_btn(
+                            "net-preset-mihomo",
+                            "内置Clash-家宽落地",
+                            is_preset_mihomo,
+                            NetworkPresetKind::MihomoAllInOne,
+                        ))
+                        .child(preset_btn(
+                            "net-preset-direct",
+                            "直连-家宽落地",
+                            is_preset_direct,
+                            NetworkPresetKind::DirectEgress,
+                        ))
+                        .child(preset_btn(
+                            "net-preset-clash",
+                            "本机Clash-家宽落地",
+                            is_preset_clash,
+                            NetworkPresetKind::ClashPlusEgress,
+                        ))
+                        .child(preset_btn(
+                            "net-preset-mihomo-only",
+                            "仅走内置Clash",
+                            is_preset_mihomo_only,
+                            NetworkPresetKind::MihomoOnly,
+                        ))
+                        .child(preset_btn(
+                            "net-preset-clash-only",
+                            "仅走本机Clash",
+                            is_preset_clash_only,
+                            NetworkPresetKind::ClashOnly,
+                        )),
+                )
+                .child({
+                    let this_flow_click = this.clone();
+                    let flow_clickable = !hop_ok || egress_enabled || using_mihomo_hop;
+                    let flow_action_tag = if !hop_ok {
+                        Some("选前置")
+                    } else if egress_enabled {
+                        Some("换出口")
+                    } else if using_mihomo_hop {
+                        Some("换前置")
+                    } else {
+                        None
+                    };
+                    h_flex()
+                        .id("net-flow-quick-picker")
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded_lg()
+                        .when(flow_clickable, |el| {
+                            el.cursor_pointer()
+                                .bg(palette.subtle_bg.opacity(0.65))
+                                .border_1()
+                                .border_color(if hop_ok {
+                                    palette.border
+                                } else {
+                                    palette.status_err.opacity(0.45)
+                                })
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .on_click(move |_, window, cx| {
+                                    let _ = this_flow_click.update(cx, |w, cx| {
+                                        if !hop_ok || !w.settings.proxy_egress_enabled {
+                                            w.open_mihomo_hop_picker_modal(
+                                                Some("选择 1 个订阅节点作为全局前置：".into()),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            w.open_account_egress_picker_modal(None, window, cx);
+                                        }
+                                    });
+                                })
+                        })
+                        .child(status_dot(
+                            if hop_ok {
+                                palette.status_ok
+                            } else {
+                                palette.status_err
+                            },
+                            hop_ok,
+                            6.,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if hop_ok {
+                                    palette.text_secondary
+                                } else {
+                                    palette.status_err
+                                })
+                                .child(if hop_ok {
+                                    format!("当前流向：{flow_summary}")
+                                } else {
+                                    format!("前置离线：{hop_dest_label}（点此切换前置）")
+                                }),
+                        )
+                        .when_some(flow_action_tag, |el, tag| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(if hop_ok {
+                                        palette.card_solid_bg
+                                    } else {
+                                        palette.err_tint
+                                    })
+                                    .border_1()
+                                    .border_color(if hop_ok {
+                                        palette.border_strong
+                                    } else {
+                                        palette.status_err.opacity(0.4)
+                                    })
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if hop_ok {
+                                        palette.text_primary
+                                    } else {
+                                        palette.status_err
+                                    })
+                                    .child(tag),
+                            )
+                        })
+                });
+
+            let top_controls = h_flex()
+                .w_full()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -3362,9 +4049,15 @@ impl Render for Workspace {
                                                 .as_deref()
                                                 .unwrap_or("未选节点");
                                             if hop_ok {
-                                                format!("内置前置 :{} · {node_label}", crate::core::models::MIHOMO_HOP_PORT)
+                                                format!(
+                                                    "内置前置 :{} · {node_label}",
+                                                    crate::core::models::MIHOMO_HOP_PORT
+                                                )
                                             } else {
-                                                format!("内置前置 :{} (离线)", crate::core::models::MIHOMO_HOP_PORT)
+                                                format!(
+                                                    "内置前置 :{} (离线)",
+                                                    crate::core::models::MIHOMO_HOP_PORT
+                                                )
                                             }
                                         } else if self.hop_status.online {
                                             format!(
@@ -3415,7 +4108,14 @@ impl Render for Workspace {
                                         )),
                                 ),
                         ),
-                )
+                );
+
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .gap(px(7.))
+                .child(top_controls)
+                .child(preset_bar)
         };
 
         let main_content: AnyElement = match self.tab {
@@ -3647,6 +4347,17 @@ impl Render for Workspace {
             })
             .when(self.mihomo_dialer_modal.is_some(), |el| {
                 el.child(modals::render_mihomo_dialer_modal(self, &this, &palette))
+            })
+            .when(self.mihomo_hop_picker_modal.is_some(), |el| {
+                el.child(modals::render_mihomo_hop_picker_modal(self, &this, &palette))
+            })
+            .when(self.account_egress_picker_modal.is_some(), |el| {
+                el.child(modals::render_account_egress_picker_modal(
+                    self, &this, &palette,
+                ))
+            })
+            .when(self.update_modal_open, |el| {
+                el.child(modals::render_update_modal(self, &this, &palette))
             })
             .when(self.proxy_modal.is_some(), |el| {
                 el.child(modals::render_proxy_modal(self, &this, &palette))

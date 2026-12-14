@@ -238,6 +238,16 @@ fn workspace_renders_dashboard_accounts_bridge_hub_and_nav_switches(cx: &mut Tes
             cx.notify();
             assert!(w.dismiss_top_overlay(cx));
             assert!(w.mihomo_sub_modal.is_none());
+            w.open_mihomo_hop_picker_modal(Some("测试弹出选前置节点".into()), Some(true), window, cx);
+            assert!(w.mihomo_hop_picker_modal.is_some());
+            cx.notify();
+            assert!(w.dismiss_top_overlay(cx));
+            assert!(w.mihomo_hop_picker_modal.is_none());
+            w.open_update_modal(cx);
+            assert!(w.update_modal_open);
+            cx.notify();
+            assert!(w.dismiss_top_overlay(cx));
+            assert!(!w.update_modal_open);
             w.tab = NavTab::Routing;
             // 验证独立「出站路由」页面的三栏规则自定义增删、跨栏去重与核心护栏拦截
             w.rule_domain_draft = "*.claude.ai".into();
@@ -552,12 +562,29 @@ fn privacy_mask_renders_each_tab_and_modal_without_panic(cx: &mut TestAppContext
     .unwrap();
     cx.run_until_parked();
 
-    win.update(cx, |root, _window, cx| {
+    win.update(cx, |root, window, cx| {
         let ws = root.view().clone().downcast::<Workspace>().unwrap();
         ws.update(cx, |w, cx| {
             w.close_relay_order_modal(cx);
             w.active_keyring_email = Some("unimported.user@gmail.com".into());
             w.open_onboarding_modal(cx);
+            w.close_onboarding_modal(false, cx);
+            w.open_account_egress_picker_modal(
+                Some("当前账号 pro-user@gmail.com 绑定节点与全局前置重复，请切换家宽：".into()),
+                window,
+                cx,
+            );
+            assert!(w.account_egress_picker_modal.is_some());
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    win.update(cx, |root, _window, cx| {
+        let ws = root.view().clone().downcast::<Workspace>().unwrap();
+        ws.update(cx, |w, cx| {
+            assert!(w.dismiss_top_overlay(cx));
+            assert!(w.account_egress_picker_modal.is_none());
         });
     })
     .unwrap();

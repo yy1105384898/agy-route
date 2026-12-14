@@ -6,7 +6,7 @@ use gpui_kit::*;
 
 use crate::core::exporter::{ExportFormat, ExportScope};
 use crate::core::models::{BridgeMode, MIHOMO_DIALER_DIRECT_SENTINEL};
-use crate::daemon::BackendCmd;
+use crate::daemon::{AccountEgressRebindScope, BackendCmd};
 use crate::ui::assets::{CatalogIcon, lucide_icon};
 use crate::ui::palette::Palette;
 use crate::ui::widgets::{account_avatar_masked, status_dot, tier_badge, toggle_switch};
@@ -6080,6 +6080,1256 @@ pub fn render_mihomo_dialer_modal(
 
     modal_backdrop("mihomo-dialer-modal-backdrop", card, move |_, cx| {
         let _ = this_dismiss.update(cx, |w, cx| w.close_mihomo_dialer_modal(cx));
+    })
+}
+
+/// 居中弹窗：快速搜索并挑选 1 个订阅节点作为「全局前置 (:11899)」替代本机 Clash。
+pub fn render_mihomo_hop_picker_modal(
+    ws: &Workspace,
+    this: &Entity<Workspace>,
+    palette: &Palette,
+) -> AnyElement {
+    let Some(ref m) = ws.mihomo_hop_picker_modal else {
+        return div().into_any_element();
+    };
+    let q = m.search_query.trim();
+    let this_close = this.clone();
+    let this_dismiss = this.clone();
+    let this_add_sub = this.clone();
+
+    let mut all_nodes: Vec<&crate::core::models::MihomoNodeSummary> = ws
+        .mihomo
+        .subscriptions
+        .iter()
+        .flat_map(|s| s.nodes.iter())
+        .filter(|n| {
+            if q.is_empty() {
+                return true;
+            }
+            n.name.to_ascii_lowercase().contains(q)
+                || n.sub_name.to_ascii_lowercase().contains(q)
+                || n.protocol.to_ascii_lowercase().contains(q)
+                || n.server_masked.to_ascii_lowercase().contains(q)
+        })
+        .collect();
+    // 排序优先级：当前已是前置 -> 已测延迟由低到高 -> 名称
+    all_nodes.sort_by(|a, b| {
+        b.is_hop_node
+            .cmp(&a.is_hop_node)
+            .then_with(|| {
+                a.delay_ms
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.delay_ms.unwrap_or(u64::MAX))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let total_subs = ws.mihomo.subscriptions.len();
+    let has_any_node = ws.mihomo.subscriptions.iter().any(|s| !s.nodes.is_empty());
+
+    let mut list_box = v_flex()
+        .id("mihomo-hop-picker-list")
+        .w_full()
+        .min_w_0()
+        .max_h(px(340.))
+        .overflow_y_scroll()
+        .gap(px(6.))
+        .pr(px(4.));
+
+    if !has_any_node {
+        list_box = list_box.child(
+            v_flex()
+                .w_full()
+                .py(px(28.))
+                .gap(px(10.))
+                .items_center()
+                .justify_center()
+                .rounded_xl()
+                .bg(palette.muted_surface_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child("当前还没有订阅节点可选"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_muted)
+                        .child("导入你的机场订阅或节点链接后，即可任选 1 个节点作为全局前置替代本机 Clash"),
+                )
+                .child(
+                    h_flex()
+                        .id("hop-picker-add-sub")
+                        .px(px(14.))
+                        .py(px(7.))
+                        .rounded_xl()
+                        .bg(palette.primary_bg)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.primary_fg)
+                        .on_click(move |_, window, cx| {
+                            let _ = this_add_sub.update(cx, |w, cx| {
+                                w.close_mihomo_hop_picker_modal(cx);
+                                w.open_mihomo_sub_modal(window, cx);
+                            });
+                        })
+                        .child("立即添加订阅"),
+                ),
+        );
+    } else if all_nodes.is_empty() {
+        list_box = list_box.child(
+            div()
+                .w_full()
+                .py(px(24.))
+                .text_center()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child("没有匹配的订阅节点，请换个关键词试试"),
+        );
+    } else {
+        for (idx, node) in all_nodes.iter().take(150).enumerate() {
+            let sid = node.sub_id.clone();
+            let nm = node.name.clone();
+            let this_pick = this.clone();
+            let is_cur = node.is_hop_node;
+            let delay_str = node
+                .delay_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "--".into());
+            let delay_color = match node.delay_ms {
+                Some(ms) if ms < 180 => palette.status_ok,
+                Some(ms) if ms < 450 => palette.accent_amber,
+                Some(_) => palette.status_err,
+                None => palette.text_faint,
+            };
+
+            list_box = list_box.child(
+                h_flex()
+                    .id(SharedString::from(format!("hop-picker-item-{idx}")))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(11.))
+                    .py(px(8.))
+                    .gap(px(8.))
+                    .rounded_xl()
+                    .cursor_pointer()
+                    .bg(if is_cur {
+                        palette.ok_tint
+                    } else {
+                        palette.card_solid_bg
+                    })
+                    .border_1()
+                    .border_color(if is_cur {
+                        palette.status_ok.opacity(0.5)
+                    } else {
+                        palette.border
+                    })
+                    .hover(|s| s.bg(palette.subtle_bg))
+                    .items_center()
+                    .justify_between()
+                    .on_click(move |_, _, cx| {
+                        let s = sid.clone();
+                        let n = nm.clone();
+                        let _ = this_pick.update(cx, |w, cx| {
+                            w.pick_mihomo_hop_from_modal(s, n, cx);
+                        });
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(status_dot(
+                                        if is_cur {
+                                            palette.status_ok
+                                        } else {
+                                            palette.status_idle
+                                        },
+                                        is_cur,
+                                        6.,
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(node.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(palette.text_faint)
+                                    .child(format!(
+                                        "{} · {} · {}",
+                                        node.sub_name,
+                                        node.protocol.to_ascii_uppercase(),
+                                        node.server_masked
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(delay_color)
+                                    .child(delay_str),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.))
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(if is_cur {
+                                        palette.status_ok
+                                    } else {
+                                        palette.primary_bg
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary_fg)
+                                    .child(if is_cur { "当前前置" } else { "选用" }),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let card = v_flex()
+        .id("mihomo-hop-picker-card")
+        .w(px(560.))
+        .max_h(px(620.))
+        .overflow_y_scroll()
+        .p(px(22.))
+        .gap(px(12.))
+        .rounded_2xl()
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border)
+        .shadow(palette.card_shadow(true))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_shrink_0().child(lucide_icon(
+                            CatalogIcon::Waypoints,
+                            16.5,
+                            palette.accent_indigo,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("选择全局前置节点（替代本机 Clash）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mihomo-hop-picker-close")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                this_close.update(cx, |w, cx| w.close_mihomo_hop_picker_modal(cx));
+                        })
+                        .child(lucide_icon(CatalogIcon::X, 16., palette.text_muted)),
+                ),
+        )
+        .when_some(m.reason.clone(), |el, reason| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(11.))
+                    .py(px(8.))
+                    .rounded_xl()
+                    .bg(palette.subtle_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(px(11.5))
+                    .text_color(palette.text_secondary)
+                    .child(reason),
+            )
+        })
+        .when(has_any_node, |el| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(Input::new(&m.search_input)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(format!("{total_subs} 订阅 · 匹配 {} 节点", all_nodes.len())),
+                    ),
+            )
+        })
+        .child(list_box);
+
+    modal_backdrop("mihomo-hop-picker-backdrop", card, move |_, cx| {
+        let _ = this_dismiss.update(cx, |w, cx| w.close_mihomo_hop_picker_modal(cx));
+    })
+}
+
+/// 居中弹窗：快速切换账号出口节点（手动家宽优先置顶，支持仅当前号 / 同节点批量 / 全号 / 一键均分家宽与顺手清理重复中转）。
+pub fn render_account_egress_picker_modal(
+    ws: &Workspace,
+    this: &Entity<Workspace>,
+    palette: &Palette,
+) -> AnyElement {
+    let Some(m) = ws.account_egress_picker_modal.as_ref() else {
+        return div().into_any_element();
+    };
+    let this_close = this.clone();
+    let this_dismiss = this.clone();
+    let this_dist = this.clone();
+    let this_clean_toggle = this.clone();
+    let this_add_proxy = this.clone();
+
+    let active_acc = ws.active_account_for_egress_picker();
+    let active_email_display = active_acc
+        .map(|a| ws.display_email(&a.email))
+        .unwrap_or_else(|| "未检测到当前账号".into());
+    let cur_bound_id = active_acc.and_then(|a| a.bound_proxy_id.clone());
+
+    let enabled_accounts_count = ws.accounts.iter().filter(|a| !a.disabled).count();
+    let same_proxy_count = match cur_bound_id.as_deref() {
+        Some(pid) => ws
+            .accounts
+            .iter()
+            .filter(|a| !a.disabled && a.bound_proxy_id.as_deref() == Some(pid))
+            .count(),
+        None => usize::from(active_acc.is_some()),
+    };
+
+    let manual_healthy_count = ws
+        .proxies
+        .iter()
+        .filter(|p| !p.is_mihomo() && p.hk_redirected != Some(true))
+        .count();
+
+    let redundant_mihomo_name = ws
+        .redundant_mihomo_egress_proxy_id()
+        .and_then(|pid| ws.proxies.iter().find(|p| p.id == pid))
+        .map(|p| p.name.clone());
+
+    let global_hop_active = !ws.settings.default_local_hop.trim().is_empty();
+    let hop_node_name = ws.settings.mihomo_hop_node_name.trim();
+
+    let q = m.search_query.trim();
+    let mut candidates: Vec<&crate::core::models::ProxyNode> = ws
+        .proxies
+        .iter()
+        .filter(|p| proxy_matches_search(p, q))
+        .collect();
+    // 排序优先级：手动家宽健康节点置顶 -> 其它健康节点 -> 停用/送中节点；同层按端口升序
+    candidates.sort_by_key(|p| {
+        let is_hk = p.hk_redirected == Some(true);
+        let is_manual = !p.is_mihomo();
+        let rank = if is_hk {
+            3u8
+        } else if is_manual && p.enabled {
+            0u8
+        } else if is_manual {
+            1u8
+        } else {
+            2u8
+        };
+        (rank, p.effective_port())
+    });
+
+    let scope_btn = |id: &'static str,
+                     label: String,
+                     target_scope: AccountEgressRebindScope,
+                     active: bool| {
+        let this_s = this.clone();
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .px(px(9.))
+            .py(px(4.))
+            .rounded_lg()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if active {
+                palette.border_strong
+            } else {
+                palette.border
+            })
+            .bg(if active {
+                palette.primary_bg
+            } else {
+                palette.card_solid_bg
+            })
+            .hover(|s| s.opacity(0.9))
+            .text_size(px(11.))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                palette.primary_fg
+            } else {
+                palette.text_secondary
+            })
+            .on_click(move |_, _, cx| {
+                let _ = this_s.update(cx, |w, cx| {
+                    if let Some(ref mut pm) = w.account_egress_picker_modal {
+                        pm.scope = target_scope;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(label)
+    };
+
+    let mut list_box = v_flex()
+        .id("account-egress-picker-list")
+        .w_full()
+        .min_w_0()
+        .max_h(px(330.))
+        .overflow_y_scroll()
+        .gap(px(6.));
+
+    if ws.proxies.is_empty() {
+        list_box = list_box.child(
+            v_flex()
+                .w_full()
+                .py(px(22.))
+                .px(px(14.))
+                .gap(px(10.))
+                .items_center()
+                .rounded_xl()
+                .bg(palette.muted_surface_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child("代理池中尚未添加任何家宽或独立出口节点"),
+                )
+                .child(
+                    div()
+                        .id("egress-picker-add-proxy")
+                        .px(px(14.))
+                        .py(px(6.5))
+                        .rounded_xl()
+                        .bg(palette.primary_bg)
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.primary_fg)
+                        .on_click(move |_, window, cx| {
+                            let _ = this_add_proxy.update(cx, |w, cx| {
+                                w.close_account_egress_picker_modal(cx);
+                                w.open_proxy_modal(None, false, window, cx);
+                            });
+                        })
+                        .child("+ 新增家宽节点"),
+                ),
+        );
+    } else if candidates.is_empty() {
+        list_box = list_box.child(
+            div()
+                .w_full()
+                .py(px(20.))
+                .text_center()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child("没有匹配当前搜索条件的出口节点"),
+        );
+    } else {
+        for (idx, p) in candidates.iter().enumerate() {
+            let pid = p.id.clone();
+            let is_cur = cur_bound_id.as_deref() == Some(p.id.as_str());
+            let is_manual = !p.is_mihomo();
+            let is_hk = p.hk_redirected == Some(true);
+            let is_dup_hop = !is_manual
+                && ws.settings.has_mihomo_hop()
+                && !hop_node_name.is_empty()
+                && p.name.trim() == hop_node_name;
+            let bound_cnt = ws
+                .accounts
+                .iter()
+                .filter(|a| !a.disabled && a.bound_proxy_id.as_deref() == Some(p.id.as_str()))
+                .count();
+
+            let ip_part = p
+                .last_egress_ip
+                .as_deref()
+                .map(|ip| format!("出口 {ip}"))
+                .unwrap_or_else(|| "待实测".into());
+            let lat_part = p
+                .last_latency_ms
+                .map(|ms| format!(" · {ms}ms"))
+                .unwrap_or_default();
+            let disabled_part = if !p.enabled { " · 选后自动启用" } else { "" };
+            let subline = format!("{ip_part}{lat_part} · 已绑 {bound_cnt} 个号{disabled_part}");
+
+            let this_pick = this.clone();
+            let dot_color = if is_hk {
+                palette.status_err
+            } else if p.enabled && p.last_egress_ip.is_some() {
+                palette.status_ok
+            } else {
+                palette.status_warn
+            };
+
+            list_box = list_box.child(
+                h_flex()
+                    .id(("egress-picker-row", idx))
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded_xl()
+                    .bg(if is_cur {
+                        palette.card_active_bg
+                    } else if is_manual && !is_hk {
+                        palette.card_solid_bg
+                    } else {
+                        palette.muted_surface_bg
+                    })
+                    .border_1()
+                    .border_color(if is_cur {
+                        palette.border_strong
+                    } else if is_manual && !is_hk {
+                        palette.status_ok.opacity(0.32)
+                    } else {
+                        palette.border
+                    })
+                    .when(!is_hk, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(palette.subtle_bg))
+                            .on_click(move |_, _, cx| {
+                                let target_id = pid.clone();
+                                let _ = this_pick.update(cx, |w, cx| {
+                                    w.pick_account_egress_from_modal(target_id, cx);
+                                });
+                            })
+                    })
+                    .when(is_hk, |el| el.opacity(0.6))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(status_dot(dot_color, !is_hk && p.enabled, 6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(p.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.))
+                                            .py(px(1.5))
+                                            .rounded_md()
+                                            .bg(palette.subtle_bg)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary)
+                                            .child(format!(":{}", p.effective_port())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(if is_manual {
+                                                palette.ok_tint
+                                            } else if is_dup_hop {
+                                                palette.warn_tint
+                                            } else {
+                                                palette.subtle_bg
+                                            })
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_manual {
+                                                palette.status_ok
+                                            } else if is_dup_hop {
+                                                palette.status_warn
+                                            } else {
+                                                palette.text_muted
+                                            })
+                                            .child(if is_manual {
+                                                if global_hop_active {
+                                                    "手动家宽 · 经前置链式"
+                                                } else {
+                                                    "手动家宽"
+                                                }
+                                            } else if is_dup_hop {
+                                                "与全局前置重复"
+                                            } else {
+                                                "订阅出口"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child(subline),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .bg(if is_hk {
+                                palette.err_tint
+                            } else if is_cur {
+                                palette.subtle_bg
+                            } else {
+                                palette.primary_bg
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_hk {
+                                palette.status_err
+                            } else if is_cur {
+                                palette.text_secondary
+                            } else {
+                                palette.primary_fg
+                            })
+                            .child(if is_hk {
+                                "已送中"
+                            } else if is_cur {
+                                "当前出口"
+                            } else {
+                                "切换"
+                            }),
+                    ),
+            );
+        }
+    }
+
+    let cleanup_checked = m.cleanup_redundant_mihomo;
+    let card = v_flex()
+        .id("account-egress-picker-card")
+        .w(px(600.))
+        .max_h(px(650.))
+        .overflow_y_scroll()
+        .p(px(22.))
+        .gap(px(12.))
+        .rounded_2xl()
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border)
+        .shadow(palette.card_shadow(true))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_shrink_0().child(lucide_icon(
+                            CatalogIcon::Network,
+                            16.5,
+                            palette.status_ok,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("切换账号出口节点（即时热切，无需重启）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("account-egress-picker-close")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ = this_close
+                                .update(cx, |w, cx| w.close_account_egress_picker_modal(cx));
+                        })
+                        .child(lucide_icon(CatalogIcon::X, 16., palette.text_muted)),
+                ),
+        )
+        .when_some(m.reason.clone(), |el, reason| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(11.))
+                    .py(px(8.5))
+                    .rounded_xl()
+                    .bg(palette.warn_tint)
+                    .border_1()
+                    .border_color(palette.status_warn.opacity(0.35))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_primary)
+                    .child(ws.display_text_redacted(&reason)),
+            )
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .px(px(11.))
+                .py(px(8.))
+                .rounded_xl()
+                .bg(palette.muted_surface_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_muted)
+                                .child("范围:"),
+                        )
+                        .child(scope_btn(
+                            "egress-scope-active",
+                            format!("仅当前号 ({active_email_display})"),
+                            AccountEgressRebindScope::ActiveOnly,
+                            m.scope == AccountEgressRebindScope::ActiveOnly,
+                        ))
+                        .when(same_proxy_count > 1, |el| {
+                            el.child(scope_btn(
+                                "egress-scope-same",
+                                format!("同节点 {same_proxy_count} 个号"),
+                                AccountEgressRebindScope::SameProxyAccounts,
+                                m.scope == AccountEgressRebindScope::SameProxyAccounts,
+                            ))
+                        })
+                        .when(enabled_accounts_count > 1, |el| {
+                            el.child(scope_btn(
+                                "egress-scope-all",
+                                format!("全部 {enabled_accounts_count} 个号"),
+                                AccountEgressRebindScope::AllAccounts,
+                                m.scope == AccountEgressRebindScope::AllAccounts,
+                            ))
+                        }),
+                )
+                .when(manual_healthy_count >= 2 && enabled_accounts_count >= 2, |el| {
+                    el.child(
+                        h_flex()
+                            .id("egress-picker-distribute-manual")
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded_lg()
+                            .bg(palette.status_ok)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.primary_fg)
+                            .on_click(move |_, _, cx| {
+                                let _ = this_dist.update(cx, |w, cx| {
+                                    w.distribute_accounts_to_manual_from_modal(cx);
+                                });
+                            })
+                            .child(lucide_icon(
+                                CatalogIcon::Sparkles,
+                                11.5,
+                                palette.primary_fg,
+                            ))
+                            .child(format!("一键均分到 {manual_healthy_count} 个家宽")),
+                    )
+                }),
+        )
+        .when_some(redundant_mihomo_name, |el, dup_name| {
+            el.child(
+                h_flex()
+                    .id("egress-picker-cleanup-toggle")
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(11.))
+                    .py(px(7.5))
+                    .rounded_xl()
+                    .bg(palette.subtle_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let _ = this_clean_toggle.update(cx, |w, cx| {
+                            if let Some(ref mut pm) = w.account_egress_picker_modal {
+                                pm.cleanup_redundant_mihomo = !pm.cleanup_redundant_mihomo;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "全部切走后顺手把「{dup_name}」移出账号出口（不影响它继续当全局前置）"
+                            )),
+                    )
+                    .child(toggle_switch(cleanup_checked, palette)),
+            )
+        })
+        .when(!ws.proxies.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(Input::new(&m.search_input)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(format!(
+                                "共 {} 节点（{manual_healthy_count} 个家宽可用）",
+                                candidates.len()
+                            )),
+                    ),
+            )
+        })
+        .child(list_box);
+
+    modal_backdrop("account-egress-picker-backdrop", card, move |_, cx| {
+        let _ = this_dismiss.update(cx, |w, cx| w.close_account_egress_picker_modal(cx));
+    })
+}
+
+/// 居中软件联网更新弹窗：展示版本对比、更新说明、实时下载/SHA-256 进度与一键原目录升级。
+pub fn render_update_modal(
+    ws: &Workspace,
+    this: &Entity<Workspace>,
+    palette: &Palette,
+) -> AnyElement {
+    if !ws.update_modal_open {
+        return div().into_any_element();
+    }
+    let this_close = this.clone();
+    let this_dismiss = this.clone();
+    let this_recheck = this.clone();
+    let this_install = this.clone();
+    let this_open_page = this.clone();
+
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let cur_build = crate::core::models::APP_BUILD_ID;
+    let info = ws.update_info.clone();
+    let prog = ws.update_progress.clone();
+    let downloading = prog.as_ref().is_some_and(|p| p.active);
+
+    let (title_badge, badge_bg, badge_fg) = match info.as_ref() {
+        Some(u) if u.has_update => (
+            format!("发现新版 v{}", u.latest_version),
+            palette.ok_tint,
+            palette.status_ok,
+        ),
+        Some(_) => ("当前已是最新".into(), palette.subtle_bg, palette.text_muted),
+        None if ws.update_checking => (
+            "正在检查…".into(),
+            palette.warn_tint,
+            palette.accent_amber,
+        ),
+        None => ("等待检查".into(), palette.subtle_bg, palette.text_muted),
+    };
+
+    let progress_block = prog.as_ref().map(|p| {
+        let pct = match p.total_bytes {
+            Some(tot) if tot > 0 => ((p.downloaded_bytes as f64 / tot as f64) * 100.0).min(100.0),
+            _ => 0.0,
+        };
+        let bytes_label = match p.total_bytes {
+            Some(tot) if tot > 0 => format!(
+                "{} / {} ({:.0}%)",
+                crate::ui::widgets::format_bytes(p.downloaded_bytes),
+                crate::ui::widgets::format_bytes(tot),
+                pct
+            ),
+            _ if p.downloaded_bytes > 0 => crate::ui::widgets::format_bytes(p.downloaded_bytes),
+            _ => String::new(),
+        };
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .p(px(11.))
+            .gap(px(6.))
+            .rounded_xl()
+            .bg(if p.error.is_some() {
+                palette.err_tint
+            } else {
+                palette.subtle_bg
+            })
+            .border_1()
+            .border_color(if p.error.is_some() {
+                palette.status_err.opacity(0.45)
+            } else {
+                palette.border
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if p.error.is_some() {
+                                palette.status_err
+                            } else {
+                                palette.text_primary
+                            })
+                            .child(p.stage.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(bytes_label),
+                    ),
+            )
+            .when(p.total_bytes.is_some() && p.error.is_none(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(palette.muted_surface_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((pct as f32 / 100.0).clamp(0.02, 1.0)))
+                                .bg(palette.status_ok),
+                        ),
+                )
+            })
+            .when_some(p.error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(palette.status_err)
+                        .child(err),
+                )
+            })
+    });
+
+    let can_install = !downloading
+        && info
+            .as_ref()
+            .is_some_and(|u| u.has_update && u.download_url.is_some());
+    let info_for_install = info.clone();
+    let page_url_opt = info.as_ref().and_then(|u| u.release_page_url.clone());
+
+    let card = v_flex()
+        .id("app-update-modal-card")
+        .w(px(540.))
+        .max_h(px(620.))
+        .overflow_y_scroll()
+        .p(px(22.))
+        .gap(px(13.))
+        .rounded_2xl()
+        .bg(palette.panel_bg)
+        .border_1()
+        .border_color(palette.border)
+        .shadow(palette.card_shadow(true))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(lucide_icon(
+                            CatalogIcon::Download,
+                            17.,
+                            palette.accent_indigo,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(15.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.text_primary)
+                                .child("软件联网更新"),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(badge_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(title_badge),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("update-modal-close")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            let _ = this_close.update(cx, |w, cx| w.close_update_modal(cx));
+                        })
+                        .child(lucide_icon(CatalogIcon::X, 16., palette.text_muted)),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .p(px(12.))
+                .gap(px(5.))
+                .rounded_xl()
+                .bg(palette.muted_surface_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(format!("当前版本：v{cur_ver}  (build {cur_build})")),
+                )
+                .when_some(info.as_ref(), |el, u| {
+                    let sha_tip = if u.expected_sha256.is_some() {
+                        "含 SHA-256 强制验签"
+                    } else {
+                        "无哈希清单"
+                    };
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "最新版本：v{} ({}) · {} · {sha_tip}",
+                                u.latest_version, u.latest_tag, u.source_label
+                            )),
+                    )
+                }),
+        )
+        .when_some(
+            info.as_ref()
+                .filter(|u| !u.release_notes.trim().is_empty()),
+            |el, u| {
+                el.child(
+                    v_flex()
+                        .id("update-notes-scroll")
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(210.))
+                        .overflow_y_scroll()
+                        .p(px(12.))
+                        .rounded_xl()
+                        .bg(palette.subtle_bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_secondary)
+                                .child(u.release_notes.clone()),
+                        ),
+                )
+            },
+        )
+        .when_some(progress_block, |el, b| el.child(b))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .pt(px(4.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .id("update-btn-recheck")
+                                .flex_shrink_0()
+                                .px(px(11.))
+                                .py(px(7.))
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.card_solid_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_recheck.update(cx, |w, cx| {
+                                        w.trigger_check_update(true, cx);
+                                    });
+                                })
+                                .child(if ws.update_checking {
+                                    "检查中…"
+                                } else {
+                                    "重新检查"
+                                }),
+                        )
+                        .when_some(page_url_opt, |el, url| {
+                            el.child(
+                                div()
+                                    .id("update-btn-open-web")
+                                    .flex_shrink_0()
+                                    .px(px(11.))
+                                    .py(px(7.))
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.card_solid_bg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.subtle_bg))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_secondary)
+                                    .on_click(move |_, _, cx| {
+                                        let u = url.clone();
+                                        let _ = this_open_page.update(cx, |_, _| {
+                                            let _ = crate::core::process::open_url_in_browser(&u);
+                                        });
+                                    })
+                                    .child("打开发布页"),
+                            )
+                        }),
+                )
+                .when(can_install, |el| {
+                    el.child(
+                        h_flex()
+                            .id("update-btn-install")
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(15.))
+                            .py(px(8.))
+                            .rounded_xl()
+                            .bg(palette.primary_bg)
+                            .cursor_pointer()
+                            .shadow(palette.button_shadow())
+                            .hover(|s| s.opacity(0.92))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.primary_fg)
+                            .on_click(move |_, _, cx| {
+                                if let Some(u) = info_for_install.clone() {
+                                    let _ = this_install.update(cx, |w, _| {
+                                        w.send_cmd(BackendCmd::DownloadAndInstallUpdate(u));
+                                    });
+                                }
+                            })
+                            .child(lucide_icon(CatalogIcon::Download, 13., palette.primary_fg))
+                            .child("下载并原地升级"),
+                    )
+                }),
+        );
+
+    modal_backdrop("app-update-modal-backdrop", card, move |_, cx| {
+        let _ = this_dismiss.update(cx, |w, cx| w.close_update_modal(cx));
     })
 }
 
