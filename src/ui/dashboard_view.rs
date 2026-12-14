@@ -84,6 +84,7 @@ pub fn render(
     let router_conns = ws.ide_router.total_conns
         + ws.bridges.iter().map(|b| b.total_conns).sum::<u64>();
 
+    let builtin_name = ws.settings.builtin_hop_short_name();
     let using_mihomo_hop = ws.settings.is_using_mihomo_hop();
     let hop_sub = if hop_direct {
         if egress_enabled {
@@ -100,12 +101,12 @@ pub fn render(
             .unwrap_or("未选节点");
         if ws.hop_status.online || ws.mihomo.hop_active {
             format!(
-                "内置Clash :{} · {node_label}",
+                "{builtin_name} :{} · {node_label}",
                 crate::core::models::MIHOMO_HOP_PORT
             )
         } else {
             format!(
-                "内置Clash :{} 离线",
+                "{builtin_name} :{} 离线",
                 crate::core::models::MIHOMO_HOP_PORT
             )
         }
@@ -143,7 +144,7 @@ pub fn render(
                 if hop_direct {
                     "已关闭 · 直连".to_string()
                 } else if using_mihomo_hop {
-                    "仅走内置Clash".to_string()
+                    format!("仅走{builtin_name}")
                 } else {
                     "仅走本机Clash".to_string()
                 }
@@ -182,7 +183,7 @@ pub fn render(
                 "全部 → 本机直连".to_string()
             } else if !egress_enabled && router_ok {
                 if using_mihomo_hop {
-                    "全部 → 内置Clash".to_string()
+                    format!("全部 → {builtin_name}")
                 } else {
                     "全部 → 本机Clash".to_string()
                 }

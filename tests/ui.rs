@@ -571,6 +571,15 @@ fn privacy_mask_renders_each_tab_and_modal_without_panic(cx: &mut TestAppContext
             w.active_keyring_email = Some("unimported.user@gmail.com".into());
             w.open_onboarding_modal(cx);
             w.close_onboarding_modal(false, cx);
+            w.open_edit_mihomo_sub_modal(
+                "sub-1".into(),
+                "测试订阅".into(),
+                "https://sub.example/xxx".into(),
+                window,
+                cx,
+            );
+            assert!(w.mihomo_sub_modal.is_some());
+            w.close_mihomo_sub_modal(cx);
             w.open_account_egress_picker_modal(
                 Some("当前账号 pro-user@gmail.com 绑定节点与全局前置重复，请切换家宽：".into()),
                 window,

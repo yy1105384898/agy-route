@@ -5559,7 +5559,7 @@ pub fn render_onboarding_modal(
     })
 }
 
-/// 添加内嵌 Mihomo 订阅 / 导入 YAML 或多协议分享链接弹窗。
+/// 添加或编辑内嵌订阅（Mihomo / sing-box 共用）弹窗。
 pub fn render_mihomo_sub_modal(
     ws: &Workspace,
     this: &Entity<Workspace>,
@@ -5568,6 +5568,7 @@ pub fn render_mihomo_sub_modal(
     let Some(ref m) = ws.mihomo_sub_modal else {
         return div().into_any_element();
     };
+    let is_edit = m.editing_sub_id.is_some();
     let this_close = this.clone();
     let this_cancel = this.clone();
     let this_dismiss = this.clone();
@@ -5605,7 +5606,11 @@ pub fn render_mihomo_sub_modal(
                                 .text_size(px(15.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_primary)
-                                .child("添加 Mihomo 订阅 / 导入节点"),
+                                .child(if is_edit {
+                                    "编辑订阅（改名 / 更换订阅链接）"
+                                } else {
+                                    "添加订阅 / 导入节点（Mihomo 与 sing-box 共用）"
+                                }),
                         ),
                 )
                 .child(
@@ -5641,24 +5646,61 @@ pub fn render_mihomo_sub_modal(
                         .min_w_0()
                         .text_size(px(11.5))
                         .text_color(palette.text_secondary)
-                        .child("订阅链接与节点配置均经本机 DPAPI 加密落盘；拉取时自动复用当前前置代理并在失败时回退直连，绝不改动本机 Clash Verge 或系统代理。"),
+                        .child(if is_edit {
+                            "只改名称将立即保存；填写新订阅链接时将自动重新拉取节点，并完整保留既有账号绑定与链式设置。".to_string()
+                        } else {
+                            "订阅链接与节点配置均经本机 DPAPI 加密落盘，一份订阅同时供 Mihomo 与 sing-box 双内核使用，绝不改动本机系统代理。".to_string()
+                        }),
                 ),
         )
         .child(field_row(
-            "订阅名称（可选）",
+            if is_edit {
+                "订阅名称（必填）"
+            } else {
+                "订阅名称（可选）"
+            },
             Input::new(&m.name_input),
             palette,
         ))
-        .child(field_row(
-            "方式 1：远程订阅链接（Clash YAML / Base64 均可）",
-            Input::new(&m.url_input),
-            palette,
-        ))
-        .child(field_row(
-            "方式 2：或直接粘贴 YAML 配置 / 多行分享链接（vless / vmess / trojan / ss / hy2 / tuic / socks5）",
-            Input::new(&m.raw_input),
-            palette,
-        ))
+        .when(is_edit, |el| {
+            let cur_masked = m
+                .existing_masked_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "（本地粘贴导入，当前无远程链接）".into());
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded_lg()
+                    .bg(palette.muted_surface_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(px(11.))
+                    .text_color(palette.text_muted)
+                    .truncate()
+                    .child(format!("当前订阅链接：{cur_masked}")),
+            )
+            .child(field_row(
+                "更换订阅链接（可选，留空保持原链接不变）",
+                Input::new(&m.url_input),
+                palette,
+            ))
+        })
+        .when(!is_edit, |el| {
+            el.child(field_row(
+                "方式 1：远程订阅链接（Clash YAML / Base64 均可）",
+                Input::new(&m.url_input),
+                palette,
+            ))
+            .child(field_row(
+                "方式 2：或直接粘贴 YAML 配置 / 多行分享链接（vless / vmess / trojan / ss / hy2 / tuic / anytls / socks5）",
+                Input::new(&m.raw_input),
+                palette,
+            ))
+        })
         .when_some(m.error.clone(), |el, err| {
             el.child(
                 div()
@@ -5721,7 +5763,7 @@ pub fn render_mihomo_sub_modal(
                             let _ = this_submit.update(cx, |w, cx| w.submit_mihomo_sub_modal(cx));
                         })
                         .child(lucide_icon(CatalogIcon::Check, 13., palette.primary_fg))
-                        .child("解析并导入"),
+                        .child(if is_edit { "保存修改" } else { "解析并导入" }),
                 ),
         );
 

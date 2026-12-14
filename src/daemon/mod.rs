@@ -282,6 +282,18 @@ pub enum BackendCmd {
     OpenAccountGeminiBridgeWeb(String),
     /// 内嵌受管 Mihomo 内核：下载官方稳定版二进制至 `<data_dir>/mihomo/`
     DownloadMihomoKernel,
+    /// 一键从 GitHub 官方 SagerNet/sing-box 下载当前平台稳定版内核
+    DownloadSingboxKernel,
+    /// 手动选择本地 sing-box 可执行文件路径
+    PickSingboxExecutable,
+    /// 一键切换内嵌代理内核引擎（"mihomo" / "singbox"），自动停旧核拉新核并保持节点绑定与全局前置不变
+    SetProxyKernelEngine(String),
+    /// 编辑已有订阅的名称与可选新订阅链接（仅改名秒保存；填入新链接则自动重拉并保留既有绑定）
+    UpdateMihomoSubscriptionMeta {
+        sub_id: String,
+        name: String,
+        new_url: Option<String>,
+    },
     /// 启动或热重载受管 Mihomo 内核（force_run=true 时即使暂无启用节点也启动便于测速）
     SyncMihomoKernel {
         force_run: bool,
@@ -3895,7 +3907,7 @@ async fn run_backend_loop(
             BackendCmd::DownloadMihomoKernel => {
                 if mihomo_downloading.swap(true, Ordering::SeqCst) {
                     let _ = evt_tx
-                        .send(BackendEvent::ToastOk("Mihomo 内核已在后台下载中…".into()))
+                        .send(BackendEvent::ToastOk("内核已在后台下载中…".into()))
                         .await;
                     continue;
                 }
@@ -3936,11 +3948,13 @@ async fn run_backend_loop(
 
                     match dl_res {
                         Ok(exe_path) => {
-                            if settings.proxy_egress_enabled {
+                            if settings.proxy_egress_enabled || settings.is_using_mihomo_hop() {
                                 let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
-                                if let Ok(proxies) = st.list_proxies() {
-                                    let _ = br.sync_nodes(&proxies).await;
-                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                if settings.proxy_egress_enabled {
+                                    if let Ok(proxies) = st.list_proxies() {
+                                        let _ = br.sync_nodes(&proxies).await;
+                                        br.refresh_ide_route_from_nodes(&proxies).await;
+                                    }
                                 }
                             }
                             let _ = tx
@@ -3954,6 +3968,279 @@ async fn run_backend_loop(
                             art.mihomo.set_last_error(Some(e.to_string())).await;
                             let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
                         }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::DownloadSingboxKernel => {
+                if mihomo_downloading.swap(true, Ordering::SeqCst) {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk("内核已在后台下载中…".into()))
+                        .await;
+                    continue;
+                }
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                let flag = mihomo_downloading.clone();
+                tokio::spawn(async move {
+                    art.mihomo.set_downloading(true).await;
+                    art.mihomo.set_last_error(None).await;
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(
+                            "正在后台下载官方 sing-box 稳定版内核…".into(),
+                        ))
+                        .await;
+                    emit_state(&st, &br, &art, &tx).await;
+
+                    let settings = st.load_settings().unwrap_or_default();
+                    let primary = ProxyTarget::from_hop_setting(&settings.default_local_hop);
+                    let dl_res = match crate::core::singbox::download_singbox_kernel(
+                        st.data_dir(),
+                        &primary,
+                    )
+                    .await
+                    {
+                        Ok(p) => Ok(p),
+                        Err(first_err) if !matches!(primary, ProxyTarget::Direct) => {
+                            crate::core::singbox::download_singbox_kernel(
+                                st.data_dir(),
+                                &ProxyTarget::Direct,
+                            )
+                            .await
+                            .map_err(|direct_err| {
+                                anyhow!(
+                                    "下载 sing-box 内核失败（前置: {first_err}；直连回退: {direct_err}）"
+                                )
+                            })
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    art.mihomo.set_downloading(false).await;
+                    art.mihomo.clear_version_cache().await;
+                    flag.store(false, Ordering::SeqCst);
+
+                    match dl_res {
+                        Ok(exe_path) => {
+                            if settings.is_singbox_engine()
+                                && (settings.proxy_egress_enabled || settings.is_using_mihomo_hop())
+                            {
+                                let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                                if settings.proxy_egress_enabled {
+                                    if let Ok(proxies) = st.list_proxies() {
+                                        let _ = br.sync_nodes(&proxies).await;
+                                        br.refresh_ide_route_from_nodes(&proxies).await;
+                                    }
+                                }
+                            }
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "sing-box 内核已就绪: {}",
+                                    exe_path.display()
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            art.mihomo.set_last_error(Some(e.to_string())).await;
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::PickSingboxExecutable => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let picked = tokio::task::spawn_blocking(|| {
+                        pick_executable_dialog("选择 sing-box 内核可执行文件", "sing-box 可执行文件", "*.exe")
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(path_buf) = picked else {
+                        return;
+                    };
+                    let path = path_buf.display().to_string();
+                    let mut settings = st.load_settings().unwrap_or_default();
+                    settings.singbox_executable = path.clone();
+                    if let Err(e) = st.save_settings(&settings) {
+                        let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        return;
+                    }
+                    art.mihomo.clear_version_cache().await;
+                    if settings.is_singbox_engine()
+                        && (settings.proxy_egress_enabled || settings.is_using_mihomo_hop())
+                    {
+                        let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                    }
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(format!("已指定 sing-box 内核路径: {path}")))
+                        .await;
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::SetProxyKernelEngine(engine) => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let norm = if engine.trim().eq_ignore_ascii_case("singbox") {
+                        "singbox"
+                    } else {
+                        "mihomo"
+                    };
+                    let mut settings = st.load_settings().unwrap_or_default();
+                    let prev_engine = settings.proxy_kernel_engine.clone();
+                    settings.proxy_kernel_engine = norm.to_string();
+                    if let Err(e) = st.save_settings(&settings) {
+                        let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        return;
+                    }
+
+                    let need_run = settings.is_using_mihomo_hop()
+                        || (settings.proxy_egress_enabled
+                            && st
+                                .list_proxies()
+                                .unwrap_or_default()
+                                .iter()
+                                .any(|p| p.enabled && p.is_mihomo()));
+                    if need_run {
+                        match art.mihomo.sync_with_store(&st, &settings, false).await {
+                            Ok(()) => {
+                                if settings.proxy_egress_enabled {
+                                    if let Ok(proxies) = st.list_proxies() {
+                                        let _ = br.sync_nodes(&proxies).await;
+                                        br.refresh_ide_route_from_nodes(&proxies).await;
+                                    }
+                                    let _ = sync_ide_route_to_active_account(&st, &br).await;
+                                }
+                                let _ = tx
+                                    .send(BackendEvent::ToastOk(format!(
+                                        "已无缝切换至 {} 内核并保持既有节点与路由在线",
+                                        settings.active_kernel_display_name()
+                                    )))
+                                    .await;
+                            }
+                            Err(e) => {
+                                settings.proxy_kernel_engine = prev_engine;
+                                let _ = st.save_settings(&settings);
+                                let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                                let _ = tx
+                                    .send(BackendEvent::ToastErr(format!(
+                                        "切换内核失败（已自动回退原内核）: {e}"
+                                    )))
+                                    .await;
+                            }
+                        }
+                    } else {
+                        art.mihomo.stop().await;
+                        let _ = tx
+                            .send(BackendEvent::ToastOk(format!(
+                                "已切换默认内嵌内核为 {}",
+                                settings.active_kernel_display_name()
+                            )))
+                            .await;
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::UpdateMihomoSubscriptionMeta {
+                sub_id,
+                name,
+                new_url,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(Some(mut sub)) = st.get_mihomo_subscription(&sub_id) else {
+                        let _ = tx.send(BackendEvent::ToastErr("未找到指定订阅".into())).await;
+                        return;
+                    };
+                    let clean_name = name.trim().to_string();
+                    if clean_name.is_empty() {
+                        let _ = tx.send(BackendEvent::ToastErr("订阅名称不能为空".into())).await;
+                        return;
+                    }
+                    let old_name = sub.name.clone();
+                    sub.name = clean_name.clone();
+
+                    let next_url_opt = new_url
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    let settings = st.load_settings().unwrap_or_default();
+                    if let Some(next_url) = next_url_opt {
+                        let _ = tx
+                            .send(BackendEvent::ToastOk("正在使用新订阅链接拉取节点…".into()))
+                            .await;
+                        match fetch_subscription_remote(&next_url, &settings.default_local_hop)
+                            .await
+                        {
+                            Ok((nodes, uinfo, _)) => {
+                                let count = nodes.len();
+                                sub.url = next_url;
+                                sub.raw_proxies_json = serde_json::to_string(&nodes)
+                                    .unwrap_or_else(|_| "[]".into());
+                                sub.node_count = count;
+                                sub.upload_bytes = uinfo.upload_bytes.or(sub.upload_bytes);
+                                sub.download_bytes = uinfo.download_bytes.or(sub.download_bytes);
+                                sub.total_bytes = uinfo.total_bytes.or(sub.total_bytes);
+                                sub.expire_unix = uinfo.expire_unix.or(sub.expire_unix);
+                                sub.updated_at = chrono::Utc::now().timestamp();
+                                sub.last_error = None;
+                                if let Err(e) = st.upsert_mihomo_subscription(&sub) {
+                                    let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                                    return;
+                                }
+                                if settings.proxy_egress_enabled || settings.is_using_mihomo_hop() {
+                                    let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
+                                    if settings.proxy_egress_enabled {
+                                        if let Ok(proxies) = st.list_proxies() {
+                                            let _ = br.sync_nodes(&proxies).await;
+                                            br.refresh_ide_route_from_nodes(&proxies).await;
+                                        }
+                                    }
+                                }
+                                let _ = tx
+                                    .send(BackendEvent::ToastOk(format!(
+                                        "订阅「{clean_name}」已更换链接并更新（共 {count} 个节点，保留既有绑定）"
+                                    )))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(BackendEvent::ToastErr(format!(
+                                        "新订阅链接拉取失败（未覆盖原链接）: {e}"
+                                    )))
+                                    .await;
+                            }
+                        }
+                    } else {
+                        if let Err(e) = st.upsert_mihomo_subscription(&sub) {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                            return;
+                        }
+                        if old_name != clean_name {
+                            if let Ok(proxies) = st.list_proxies() {
+                                for mut p in proxies {
+                                    if p.mihomo_ref().is_some_and(|(sid, _)| sid == sub.id) {
+                                        p.notes = format!("来自内嵌订阅「{clean_name}」");
+                                        let _ = st.upsert_proxy(&p);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx
+                            .send(BackendEvent::ToastOk(format!("已将订阅重命名为「{clean_name}」")))
+                            .await;
                     }
                     emit_state(&st, &br, &art, &tx).await;
                 });
@@ -4107,11 +4394,13 @@ async fn run_backend_loop(
                             sub.updated_at = chrono::Utc::now().timestamp();
                             sub.last_error = None;
                             let _ = st.upsert_mihomo_subscription(&sub);
-                            if settings.proxy_egress_enabled {
+                            if settings.proxy_egress_enabled || settings.is_using_mihomo_hop() {
                                 let _ = art.mihomo.sync_with_store(&st, &settings, false).await;
-                                if let Ok(proxies) = st.list_proxies() {
-                                    let _ = br.sync_nodes(&proxies).await;
-                                    br.refresh_ide_route_from_nodes(&proxies).await;
+                                if settings.proxy_egress_enabled {
+                                    if let Ok(proxies) = st.list_proxies() {
+                                        let _ = br.sync_nodes(&proxies).await;
+                                        br.refresh_ide_route_from_nodes(&proxies).await;
+                                    }
                                 }
                             }
                             let _ = tx

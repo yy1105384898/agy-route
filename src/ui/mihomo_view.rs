@@ -223,11 +223,15 @@ fn render_kernel_status_card(
     total_enabled_nodes: usize,
 ) -> impl IntoElement {
     let m = &ws.mihomo;
+    let is_singbox = ws.settings.is_singbox_engine();
+    let engine_name = ws.settings.active_kernel_display_name();
     let this_dl = this.clone();
     let this_pick = this.clone();
     let this_start = this.clone();
     let this_stop = this.clone();
     let this_add = this.clone();
+    let this_eng_m = this.clone();
+    let this_eng_s = this.clone();
 
     let (dot_color, glow, status_label, status_bg, status_fg) = if m.downloading {
         (
@@ -248,6 +252,11 @@ fn render_kernel_status_card(
         } else {
             String::new()
         };
+        let skip_tag = if is_singbox && m.skipped_nodes_count > 0 {
+            format!(" · 跳过 {} 冷门节点", m.skipped_nodes_count)
+        } else {
+            String::new()
+        };
         let egress_listeners = m
             .active_listeners
             .saturating_sub(usize::from(m.hop_active));
@@ -255,7 +264,7 @@ fn render_kernel_status_card(
             palette.status_ok,
             true,
             format!(
-                "运行中 · {pid_str} · {port_str}{hop_tag} · {egress_listeners} 个账号出口"
+                "运行中 · {pid_str} · {port_str}{hop_tag} · {egress_listeners} 个账号出口{skip_tag}"
             ),
             palette.ok_tint,
             palette.status_ok,
@@ -276,7 +285,7 @@ fn render_kernel_status_card(
         (
             palette.status_warn,
             false,
-            "未检测到 Mihomo 内核".to_string(),
+            format!("未检测到 {engine_name} 内核"),
             palette.warn_tint,
             palette.accent_amber,
         )
@@ -290,8 +299,86 @@ fn render_kernel_status_card(
             .unwrap_or_default();
         format!("{ver}{path}")
     } else {
-        "完全独立隔离运行（绝不开 TUN / 绝不改系统代理 / 绝不占 7890），点击右侧「下载官方内核」即可开箱使用".to_string()
+        format!(
+            "完全独立隔离运行（绝不开 TUN / 绝不改系统代理 / 绝不占 7890），点击右侧「下载官方内核」即可获取 {engine_name}"
+        )
     };
+
+    let engine_switcher = h_flex()
+        .p(px(2.5))
+        .rounded_lg()
+        .bg(palette.subtle_bg)
+        .border_1()
+        .border_color(palette.border)
+        .gap(px(2.))
+        .child(
+            h_flex()
+                .id("kernel-engine-mihomo")
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.5))
+                .py(px(3.))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if !is_singbox {
+                    palette.primary_bg
+                } else {
+                    Hsla::transparent_black()
+                })
+                .text_size(px(11.))
+                .font_weight(if !is_singbox {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if !is_singbox {
+                    palette.primary_fg
+                } else {
+                    palette.text_secondary
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this_eng_m.update(cx, |w, _| {
+                        if w.settings.is_singbox_engine() {
+                            w.send_cmd(BackendCmd::SetProxyKernelEngine("mihomo".into()));
+                        }
+                    });
+                })
+                .child("Mihomo"),
+        )
+        .child(
+            h_flex()
+                .id("kernel-engine-singbox")
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.5))
+                .py(px(3.))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if is_singbox {
+                    palette.primary_bg
+                } else {
+                    Hsla::transparent_black()
+                })
+                .text_size(px(11.))
+                .font_weight(if is_singbox {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_singbox {
+                    palette.primary_fg
+                } else {
+                    palette.text_secondary
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this_eng_s.update(cx, |w, _| {
+                        if !w.settings.is_singbox_engine() {
+                            w.send_cmd(BackendCmd::SetProxyKernelEngine("singbox".into()));
+                        }
+                    });
+                })
+                .child("sing-box"),
+        );
 
     v_flex()
         .w_full()
@@ -328,8 +415,9 @@ fn render_kernel_status_card(
                                         .text_size(px(14.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.text_primary)
-                                        .child("内嵌 Mihomo 内核"),
+                                        .child(format!("内嵌 {engine_name} 内核")),
                                 )
+                                .child(engine_switcher)
                                 .child(
                                     div()
                                         .px(px(8.))
@@ -390,7 +478,11 @@ fn render_kernel_status_card(
                                 .on_click(move |_, _, cx| {
                                     let _ = this_dl.update(cx, |w, _| {
                                         if !w.mihomo.downloading {
-                                            w.send_cmd(BackendCmd::DownloadMihomoKernel);
+                                            if w.settings.is_singbox_engine() {
+                                                w.send_cmd(BackendCmd::DownloadSingboxKernel);
+                                            } else {
+                                                w.send_cmd(BackendCmd::DownloadMihomoKernel);
+                                            }
                                         }
                                     });
                                 })
@@ -430,9 +522,13 @@ fn render_kernel_status_card(
                                 .text_color(palette.text_secondary)
                                 .on_click(move |_, _, cx| {
                                     let _ = this_pick.update(cx, |w, _| {
-                                        w.send_cmd(BackendCmd::PickExecutablePath {
-                                            target: "mihomo".into(),
-                                        });
+                                        if w.settings.is_singbox_engine() {
+                                            w.send_cmd(BackendCmd::PickSingboxExecutable);
+                                        } else {
+                                            w.send_cmd(BackendCmd::PickExecutablePath {
+                                                target: "mihomo".into(),
+                                            });
+                                        }
                                     });
                                 })
                                 .child(lucide_icon(
@@ -875,6 +971,9 @@ fn render_subscription_meta_bar(
     this: &Entity<Workspace>,
     palette: &Palette,
 ) -> impl IntoElement {
+    let sid_edit = sub.id.clone();
+    let sub_name_edit = sub.name.clone();
+    let sub_masked_edit = sub.masked_url.clone();
     let sid_refresh = sub.id.clone();
     let sid_test = sub.id.clone();
     let sid_del = sub.id.clone();
@@ -882,6 +981,7 @@ fn render_subscription_meta_bar(
     let del_key = format!("del-mihomo-sub:{}", sub.id);
     let del_armed = ws.is_confirm_armed(&del_key);
 
+    let this_edit = this.clone();
     let this_refresh = this.clone();
     let this_test = this.clone();
     let this_del = this.clone();
@@ -975,6 +1075,38 @@ fn render_subscription_meta_bar(
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.))
+                        .child(
+                            h_flex()
+                                .id("mihomo-sub-edit")
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .px(px(10.))
+                                .py(px(5.5))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.card_solid_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .on_click(move |_, window, cx| {
+                                    let id_c = sid_edit.clone();
+                                    let nm_c = sub_name_edit.clone();
+                                    let url_c = sub_masked_edit.clone();
+                                    let _ = this_edit.update(cx, |w, cx| {
+                                        w.open_edit_mihomo_sub_modal(id_c, nm_c, url_c, window, cx);
+                                    });
+                                })
+                                .child(lucide_icon(
+                                    CatalogIcon::Pencil,
+                                    12.,
+                                    palette.text_secondary,
+                                ))
+                                .child("编辑"),
+                        )
                         .when(sub.has_url, |el| {
                             el.child(
                                 h_flex()

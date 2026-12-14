@@ -39,7 +39,7 @@ pub const MIHOMO_HOP_PORT: u16 = 11899;
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yy1105384898/agy-route/releases/latest";
 /// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
-pub const APP_BUILD_ID: &str = "20261214-10";
+pub const APP_BUILD_ID: &str = "20261214-11";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
@@ -684,6 +684,10 @@ fn default_update_feed_url() -> String {
     DEFAULT_UPDATE_FEED_URL.to_string()
 }
 
+fn default_proxy_kernel_engine() -> String {
+    "mihomo".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     /// 默认本地前置跳板（如 127.0.0.1:10808）
@@ -859,6 +863,12 @@ pub struct AppSettings {
     /// 可选自定义内嵌 Mihomo (Clash Meta) 内核路径；留空自动查找同目录或 `<data_dir>/mihomo/`
     #[serde(default)]
     pub mihomo_executable: String,
+    /// 内嵌代理内核引擎：`"mihomo"`（默认）或 `"singbox"`（一键热切换，共用同一份订阅）
+    #[serde(default = "default_proxy_kernel_engine")]
+    pub proxy_kernel_engine: String,
+    /// 可选自定义内嵌 sing-box 内核路径；留空自动查找同目录或 `<data_dir>/singbox/`
+    #[serde(default)]
+    pub singbox_executable: String,
     /// 内嵌 Mihomo 选作「内置前置跳板」(:11899) 的订阅 ID（空表示未配置）
     #[serde(default)]
     pub mihomo_hop_sub_id: String,
@@ -942,6 +952,8 @@ impl Default for AppSettings {
             gemini_bridge_named_origin: String::new(),
             gemini_bridge_tunnel_token: String::new(),
             mihomo_executable: String::new(),
+            proxy_kernel_engine: default_proxy_kernel_engine(),
+            singbox_executable: String::new(),
             mihomo_hop_sub_id: String::new(),
             mihomo_hop_node_name: String::new(),
             auto_hop_failover: true,
@@ -977,7 +989,32 @@ impl AppSettings {
         format!("antigravity/hub/{ver} (aidev_client; os_type={os_type}; arch={arch})")
     }
 
-    /// 内嵌 Mihomo「内置前置跳板」固定本地地址（`127.0.0.1:11899`）。
+    /// 当前是否选用内嵌 `sing-box` 代理内核（否则为默认 `Mihomo`）。
+    pub fn is_singbox_engine(&self) -> bool {
+        self.proxy_kernel_engine
+            .trim()
+            .eq_ignore_ascii_case("singbox")
+    }
+
+    /// 当前启用内置内核的规范显示名（`Mihomo` 或 `sing-box`）。
+    pub fn active_kernel_display_name(&self) -> &'static str {
+        if self.is_singbox_engine() {
+            "sing-box"
+        } else {
+            "Mihomo"
+        }
+    }
+
+    /// 当前内置前置的简短显示名（`内置Clash` 或 `内置sing-box`）。
+    pub fn builtin_hop_short_name(&self) -> &'static str {
+        if self.is_singbox_engine() {
+            "内置sing-box"
+        } else {
+            "内置Clash"
+        }
+    }
+
+    /// 内嵌内核「内置前置跳板」固定本地地址（`127.0.0.1:11899`）。
     pub fn mihomo_hop_addr() -> String {
         format!("127.0.0.1:{MIHOMO_HOP_PORT}")
     }
@@ -1136,12 +1173,25 @@ pub struct MihomoSubscriptionSummary {
     pub nodes: Vec<MihomoNodeSummary>,
 }
 
-/// 内嵌 Mihomo 内核运行态与订阅汇总快照（供 UI 与 CLI 观测）。
+/// 内嵌代理内核（Mihomo / sing-box）运行态与订阅汇总快照（供 UI 与 CLI 观测）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MihomoStatusSnapshot {
+    /// 当前选用的内核引擎：`"mihomo"` 或 `"singbox"`
+    #[serde(default)]
+    pub active_engine: String,
     pub kernel_available: bool,
     pub kernel_path: Option<String>,
     pub kernel_version: Option<String>,
+    /// sing-box 内核独立探测状态（便于界面随时展示双核就绪情况）
+    #[serde(default)]
+    pub singbox_available: bool,
+    #[serde(default)]
+    pub singbox_path: Option<String>,
+    #[serde(default)]
+    pub singbox_version: Option<String>,
+    /// sing-box 模式下被安全跳过的冷门协议节点数量
+    #[serde(default)]
+    pub skipped_nodes_count: usize,
     pub running: bool,
     pub pid: Option<u32>,
     pub control_port: Option<u16>,

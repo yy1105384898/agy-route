@@ -82,31 +82,32 @@ pub fn render(
             .find(|b| b.proxy_id == p.id || b.local_port == p.effective_port())
     });
 
+    let builtin_name = ws.settings.builtin_hop_short_name();
     // 当前场景模式胶囊名称与颜色
     let (mode_name, mode_tone) = if !egress_enabled {
         if hop_direct {
-            ("代理出口已关 · 本机直连", NodeTone::Warn)
+            ("代理出口已关 · 本机直连".to_string(), NodeTone::Warn)
         } else if using_mihomo {
             (
-                "仅走内置Clash",
+                format!("仅走{builtin_name}"),
                 if hop_ok { NodeTone::Ok } else { NodeTone::Err },
             )
         } else {
             (
-                "仅走本机Clash",
+                "仅走本机Clash".to_string(),
                 if hop_ok { NodeTone::Ok } else { NodeTone::Err },
             )
         }
     } else if using_mihomo && has_mihomo_hop {
         (
-            "内置Clash-家宽落地",
+            format!("{builtin_name}-家宽落地"),
             if hop_ok { NodeTone::Ok } else { NodeTone::Err },
         )
     } else if hop_direct {
-        ("直连-家宽落地", NodeTone::Ok)
+        ("直连-家宽落地".to_string(), NodeTone::Ok)
     } else {
         (
-            "本机Clash-家宽落地",
+            "本机Clash-家宽落地".to_string(),
             if hop_ok { NodeTone::Ok } else { NodeTone::Err },
         )
     };
@@ -157,7 +158,7 @@ pub fn render(
             (format!(":{MIHOMO_HOP_PORT} 离线"), NodeTone::Err)
         };
         (
-            "内置Clash".to_string(),
+            builtin_name.to_string(),
             badge,
             node_name.to_string(),
             tone,
@@ -233,7 +234,7 @@ pub fn render(
         if hop_direct {
             "全部 → 本机直连".to_string()
         } else if using_mihomo {
-            "全部 → 内置Clash".to_string()
+            format!("全部 → {builtin_name}")
         } else {
             "全部 → 本机Clash".to_string()
         }
@@ -242,7 +243,7 @@ pub fn render(
     } else if fallback_direct || hop_direct {
         "其余 → 本机直连".to_string()
     } else if using_mihomo {
-        "其余 → 内置Clash".to_string()
+        format!("其余 → {builtin_name}")
     } else {
         "其余 → 本机Clash".to_string()
     };

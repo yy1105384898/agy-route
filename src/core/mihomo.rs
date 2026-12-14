@@ -615,7 +615,7 @@ pub fn build_runtime_yaml(
     Ok((yaml_text, total_proxies, active_listeners, hop_active))
 }
 
-fn creates_dialer_cycle(
+pub(crate) fn creates_dialer_cycle(
     start: &str,
     first_hop: &str,
     edges: &HashMap<String, String>,
@@ -794,10 +794,12 @@ impl Drop for WinJobGuard {
 struct MihomoInner {
     child: Option<Child>,
     pid: Option<u32>,
+    running_engine: String,
     control_port: Option<u16>,
     secret: String,
     last_yaml: String,
     total_proxies_loaded: usize,
+    skipped_nodes_count: usize,
     active_listeners: usize,
     hop_active: bool,
     downloading: bool,
@@ -805,6 +807,7 @@ struct MihomoInner {
     delays: HashMap<String, u64>,
     logs: Arc<Mutex<VecDeque<String>>>,
     cached_kernel_version: Option<(PathBuf, Option<String>)>,
+    cached_singbox_version: Option<(PathBuf, Option<String>)>,
     #[cfg(windows)]
     job: Option<WinJobGuard>,
 }
@@ -814,10 +817,12 @@ impl Default for MihomoInner {
         Self {
             child: None,
             pid: None,
+            running_engine: String::new(),
             control_port: None,
             secret: String::new(),
             last_yaml: String::new(),
             total_proxies_loaded: 0,
+            skipped_nodes_count: 0,
             active_listeners: 0,
             hop_active: false,
             downloading: false,
@@ -825,6 +830,7 @@ impl Default for MihomoInner {
             delays: HashMap::new(),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MIHOMO_LOGS))),
             cached_kernel_version: None,
+            cached_singbox_version: None,
             #[cfg(windows)]
             job: None,
         }
@@ -855,6 +861,7 @@ impl MihomoSupervisor {
     pub async fn clear_version_cache(&self) {
         let mut g = self.inner.lock().await;
         g.cached_kernel_version = None;
+        g.cached_singbox_version = None;
     }
 
     /// 停止运行中的受管 Mihomo 子进程并释放监听端口。
@@ -873,10 +880,12 @@ impl MihomoSupervisor {
             g.job = None;
         }
         g.pid = None;
+        g.running_engine.clear();
         g.control_port = None;
         g.last_yaml.clear();
         g.active_listeners = 0;
         g.total_proxies_loaded = 0;
+        g.skipped_nodes_count = 0;
         g.hop_active = false;
     }
 
@@ -924,27 +933,62 @@ impl MihomoSupervisor {
             None
         };
 
+        let use_singbox = settings.is_singbox_engine();
+        let target_engine = if use_singbox { "singbox" } else { "mihomo" };
+
         if !force_run && !has_enabled_mihomo_proxy && !want_hop {
             self.stop().await;
             return Ok(());
         }
 
-        let Some(kernel_exe) = detect_mihomo_executable(store.data_dir(), settings) else {
-            let msg = "未找到内嵌 Mihomo 内核，请先在「网络 → 订阅内核」一键下载或指定内核路径".to_string();
+        // 若目标内核与当前运行中内核不一致，先干净停掉旧内核进程
+        {
             let mut g = self.inner.lock().await;
-            g.last_error = Some(msg.clone());
-            bail!("{msg}");
+            let alive_now = Self::is_child_alive_locked(&mut g);
+            if alive_now && g.running_engine != target_engine {
+                Self::kill_child_locked(&mut g).await;
+            }
+        }
+
+        let kernel_exe = if use_singbox {
+            match crate::core::singbox::detect_singbox_executable(store.data_dir(), settings) {
+                Some(p) => p,
+                None => {
+                    let msg = "未找到内嵌 sing-box 内核，请先在「网络 → 订阅内核」一键下载或指定 sing-box.exe 路径".to_string();
+                    let mut g = self.inner.lock().await;
+                    g.last_error = Some(msg.clone());
+                    bail!("{msg}");
+                }
+            }
+        } else {
+            match detect_mihomo_executable(store.data_dir(), settings) {
+                Some(p) => p,
+                None => {
+                    let msg = "未找到内嵌 Mihomo 内核，请先在「网络 → 订阅内核」一键下载或指定内核路径".to_string();
+                    let mut g = self.inner.lock().await;
+                    g.last_error = Some(msg.clone());
+                    bail!("{msg}");
+                }
+            }
         };
 
-        let mdir = mihomo_data_dir(store.data_dir());
-        std::fs::create_dir_all(&mdir)
-            .with_context(|| format!("创建 Mihomo 运行目录失败: {}", mdir.display()))?;
-        let runtime_yaml_path = mdir.join("runtime.yaml");
+        let work_dir = if use_singbox {
+            crate::core::singbox::singbox_data_dir(store.data_dir())
+        } else {
+            mihomo_data_dir(store.data_dir())
+        };
+        std::fs::create_dir_all(&work_dir)
+            .with_context(|| format!("创建内核运行目录失败: {}", work_dir.display()))?;
+        let runtime_cfg_path = if use_singbox {
+            work_dir.join("runtime.json")
+        } else {
+            work_dir.join("runtime.yaml")
+        };
 
-        // 判断是否已在运行且可以热重载
-        let (alive, cur_port, cur_secret, prev_yaml) = {
+        // 判断是否已在运行且可以跳过或热重载
+        let (alive, cur_port, cur_secret, prev_cfg) = {
             let mut g = self.inner.lock().await;
-            let alive = Self::is_child_alive_locked(&mut g);
+            let alive = Self::is_child_alive_locked(&mut g) && g.running_engine == target_engine;
             (alive, g.control_port, g.secret.clone(), g.last_yaml.clone())
         };
 
@@ -953,64 +997,87 @@ impl MihomoSupervisor {
         } else {
             let port = pick_free_control_port();
             if port == 0 {
-                bail!("无法为内嵌 Mihomo 分配空闲本地控制端口（19920-19959 均被占用）");
+                bail!("无法为内嵌内核分配空闲本地控制端口（19920-19959 均被占用）");
             }
             (port, random_hex_secret())
         };
 
-        let (yaml_text, total_proxies, active_listeners, hop_active) = build_runtime_yaml(
-            ctrl_port,
-            &secret,
-            &subs,
-            &proxies,
-            hop_target,
-            settings.proxy_egress_enabled,
-        )?;
+        let (cfg_text, total_proxies, skipped_proxies, active_listeners, hop_active) =
+            if use_singbox {
+                let built = crate::core::singbox::build_singbox_runtime_json(
+                    ctrl_port,
+                    &secret,
+                    &subs,
+                    &proxies,
+                    hop_target,
+                    settings.proxy_egress_enabled,
+                )?;
+                (
+                    built.json_text,
+                    built.total_proxies,
+                    built.skipped_proxies,
+                    built.active_listeners,
+                    built.hop_active,
+                )
+            } else {
+                let (yaml, total, active_l, hop_a) = build_runtime_yaml(
+                    ctrl_port,
+                    &secret,
+                    &subs,
+                    &proxies,
+                    hop_target,
+                    settings.proxy_egress_enabled,
+                )?;
+                (yaml, total, 0usize, active_l, hop_a)
+            };
 
-        if alive && yaml_text == prev_yaml {
+        if alive && cfg_text == prev_cfg {
             return Ok(());
         }
 
-        crate::core::keyring_win::atomic_write(&runtime_yaml_path, yaml_text.as_bytes())
-            .with_context(|| format!("写入 Mihomo 配置失败: {}", runtime_yaml_path.display()))?;
+        crate::core::keyring_win::atomic_write(&runtime_cfg_path, cfg_text.as_bytes())
+            .with_context(|| format!("写入内核运行配置失败: {}", runtime_cfg_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(
-                &runtime_yaml_path,
+                &runtime_cfg_path,
                 std::fs::Permissions::from_mode(0o600),
             );
         }
 
-        // 若已运行，优先尝试 REST API 热重载（不断存量连接、不重绑控制口）
-        if alive {
-            if let Ok(()) = reload_mihomo_via_api(ctrl_port, &secret, &runtime_yaml_path).await {
+        // Mihomo 支持 REST API 热重载；sing-box 变更配置时干净重启（~100ms，零状态残留）
+        if alive && !use_singbox {
+            if let Ok(()) = reload_mihomo_via_api(ctrl_port, &secret, &runtime_cfg_path).await {
                 if hop_active {
                     let _ = wait_local_port_ready(MIHOMO_HOP_PORT, 1500).await;
                 }
                 let mut g = self.inner.lock().await;
-                g.last_yaml = yaml_text;
+                g.last_yaml = cfg_text;
                 g.total_proxies_loaded = total_proxies;
+                g.skipped_nodes_count = skipped_proxies;
                 g.active_listeners = active_listeners;
                 g.hop_active = hop_active;
                 g.last_error = None;
                 return Ok(());
             }
-            // 热重载失败则回退到干净重启
+            self.stop().await;
+        } else if alive {
             self.stop().await;
         }
 
-        // 冷启动受管 Mihomo 子进程
+        // 冷启动受管子进程（Mihomo 或 sing-box）
         let logs_arc = {
             let g = self.inner.lock().await;
             g.logs.clone()
         };
         let mut cmd = Command::new(&kernel_exe);
-        cmd.arg("-d")
-            .arg(&mdir)
-            .arg("-f")
-            .arg(&runtime_yaml_path)
-            .stdin(Stdio::null())
+        if use_singbox {
+            cmd.arg("run").arg("-c").arg(&runtime_cfg_path);
+        } else {
+            cmd.arg("-d").arg(&work_dir).arg("-f").arg(&runtime_cfg_path);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -1020,9 +1087,13 @@ impl MihomoSupervisor {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("启动内嵌 Mihomo 内核失败: {}", kernel_exe.display()))?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "启动内嵌 {} 内核失败: {}",
+                settings.active_kernel_display_name(),
+                kernel_exe.display()
+            )
+        })?;
         let pid = child.id();
 
         if let Some(stdout) = child.stdout.take() {
@@ -1067,10 +1138,12 @@ impl MihomoSupervisor {
             let mut g = self.inner.lock().await;
             g.child = Some(child);
             g.pid = pid;
+            g.running_engine = target_engine.to_string();
             g.control_port = Some(ctrl_port);
             g.secret = secret.clone();
-            g.last_yaml = yaml_text;
+            g.last_yaml = cfg_text;
             g.total_proxies_loaded = total_proxies;
+            g.skipped_nodes_count = skipped_proxies;
             g.active_listeners = active_listeners;
             g.hop_active = hop_active;
             g.last_error = None;
@@ -1226,18 +1299,27 @@ impl MihomoSupervisor {
         Ok((ok_cnt, total))
     }
 
-    /// 采集脱敏后的 Mihomo 内核状态与订阅/节点汇总快照（供 UI 与 CLI 展示）。
+    /// 采集脱敏后的双内核（Mihomo / sing-box）运行态与订阅/节点汇总快照（供 UI 与 CLI 展示）。
     pub async fn snapshot(&self, store: &Store, settings: &AppSettings) -> MihomoStatusSnapshot {
-        let kernel_path_buf = detect_mihomo_executable(store.data_dir(), settings);
+        let use_singbox = settings.is_singbox_engine();
+        let active_engine = if use_singbox { "singbox" } else { "mihomo" }.to_string();
+        let mihomo_path_buf = detect_mihomo_executable(store.data_dir(), settings);
+        let singbox_path_buf =
+            crate::core::singbox::detect_singbox_executable(store.data_dir(), settings);
 
-        let cached_ver = {
+        let (cached_m_ver, cached_s_ver) = {
             let g = self.inner.lock().await;
-            match (&kernel_path_buf, &g.cached_kernel_version) {
+            let mv = match (&mihomo_path_buf, &g.cached_kernel_version) {
                 (Some(p), Some((cp, ver))) if cp == p => Some(ver.clone()),
                 _ => None,
-            }
+            };
+            let sv = match (&singbox_path_buf, &g.cached_singbox_version) {
+                (Some(p), Some((cp, ver))) if cp == p => Some(ver.clone()),
+                _ => None,
+            };
+            (mv, sv)
         };
-        let kernel_version = match (kernel_path_buf.as_ref(), cached_ver) {
+        let mihomo_version = match (mihomo_path_buf.as_ref(), cached_m_ver) {
             (Some(_), Some(ver)) => ver,
             (Some(p), None) => {
                 let p_clone = p.clone();
@@ -1247,6 +1329,22 @@ impl MihomoSupervisor {
                     .flatten();
                 let mut g = self.inner.lock().await;
                 g.cached_kernel_version = Some((p.clone(), ver.clone()));
+                ver
+            }
+            (None, _) => None,
+        };
+        let singbox_version = match (singbox_path_buf.as_ref(), cached_s_ver) {
+            (Some(_), Some(ver)) => ver,
+            (Some(p), None) => {
+                let p_clone = p.clone();
+                let ver = tokio::task::spawn_blocking(move || {
+                    crate::core::singbox::read_singbox_version(&p_clone)
+                })
+                .await
+                .ok()
+                .flatten();
+                let mut g = self.inner.lock().await;
+                g.cached_singbox_version = Some((p.clone(), ver.clone()));
                 ver
             }
             (None, _) => None,
@@ -1261,6 +1359,7 @@ impl MihomoSupervisor {
             control_port,
             active_listeners,
             total_proxies_loaded,
+            skipped_nodes_count,
             hop_active,
             downloading,
             last_error,
@@ -1276,6 +1375,7 @@ impl MihomoSupervisor {
                 g.control_port,
                 g.active_listeners,
                 g.total_proxies_loaded,
+                g.skipped_nodes_count,
                 alive && g.hop_active,
                 g.downloading,
                 g.last_error.clone(),
@@ -1322,10 +1422,29 @@ impl MihomoSupervisor {
             })
             .collect();
 
+        let (active_available, active_path, active_version) = if use_singbox {
+            (
+                singbox_path_buf.is_some(),
+                singbox_path_buf.as_ref().map(|p| p.display().to_string()),
+                singbox_version.clone(),
+            )
+        } else {
+            (
+                mihomo_path_buf.is_some(),
+                mihomo_path_buf.as_ref().map(|p| p.display().to_string()),
+                mihomo_version,
+            )
+        };
+
         MihomoStatusSnapshot {
-            kernel_available: kernel_path_buf.is_some(),
-            kernel_path: kernel_path_buf.map(|p| p.display().to_string()),
-            kernel_version,
+            active_engine,
+            kernel_available: active_available,
+            kernel_path: active_path,
+            kernel_version: active_version,
+            singbox_available: singbox_path_buf.is_some(),
+            singbox_path: singbox_path_buf.map(|p| p.display().to_string()),
+            singbox_version,
+            skipped_nodes_count,
             running,
             pid,
             control_port,

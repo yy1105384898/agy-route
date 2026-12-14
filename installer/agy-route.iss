@@ -54,6 +54,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for agy-route"; Gro
 Source: "..\target\release\agy-route.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\agy-route-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\mihomo.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\target\release\sing-box.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

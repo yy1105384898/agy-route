@@ -276,8 +276,10 @@ pub struct ExportModalState {
     pub only_filtered: bool,
 }
 
-/// 添加 Mihomo 订阅 / 导入配置弹窗状态。
+/// 添加或编辑内嵌订阅（Mihomo / sing-box 共用）弹窗状态。
 pub struct MihomoSubModalState {
+    pub editing_sub_id: Option<String>,
+    pub existing_masked_url: Option<String>,
     pub name_input: Entity<InputState>,
     pub url_input: Entity<InputState>,
     pub raw_input: Entity<InputState>,
@@ -2234,6 +2236,37 @@ impl Workspace {
             )
         });
         self.mihomo_sub_modal = Some(MihomoSubModalState {
+            editing_sub_id: None,
+            existing_masked_url: None,
+            name_input,
+            url_input,
+            raw_input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn open_edit_mihomo_sub_modal(
+        &mut self,
+        sub_id: String,
+        current_name: String,
+        masked_url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("请输入订阅名称（如：自建节点 / 主力机场）")
+                .default_value(current_name)
+        });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空保持原链接不变；如需更换直接粘贴新订阅 URL（自动拉取并保留绑定）")
+        });
+        let raw_input = cx.new(|cx| InputState::new(window, cx));
+        self.mihomo_sub_modal = Some(MihomoSubModalState {
+            editing_sub_id: Some(sub_id),
+            existing_masked_url: Some(masked_url),
             name_input,
             url_input,
             raw_input,
@@ -2251,9 +2284,32 @@ impl Workspace {
         let Some(ref mut modal) = self.mihomo_sub_modal else {
             return;
         };
+        let editing_id = modal.editing_sub_id.clone();
         let name = modal.name_input.read(cx).value().trim().to_string();
         let url = modal.url_input.read(cx).value().trim().to_string();
         let raw_content = modal.raw_input.read(cx).value().trim().to_string();
+
+        if let Some(sub_id) = editing_id {
+            if name.is_empty() {
+                modal.error = Some("订阅名称不能为空".into());
+                cx.notify();
+                return;
+            }
+            if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+                modal.error = Some("新订阅链接必须以 http:// 或 https:// 开头".into());
+                cx.notify();
+                return;
+            }
+            self.mihomo_sub_modal = None;
+            self.send_cmd(BackendCmd::UpdateMihomoSubscriptionMeta {
+                sub_id,
+                name,
+                new_url: if url.is_empty() { None } else { Some(url) },
+            });
+            cx.notify();
+            return;
+        }
+
         if url.is_empty() && raw_content.is_empty() {
             modal.error = Some("请至少填写远程订阅链接，或在下方粘贴 YAML / 代理分享链接".into());
             cx.notify();
@@ -3631,6 +3687,7 @@ impl Render for Workspace {
                 (Some(nm), None) => nm.to_string(),
                 _ => "未绑账号".into(),
             };
+            let builtin_label = self.settings.builtin_hop_short_name();
             let egress_label = match active_proxy_node {
                 Some(p) if !p.is_mihomo() => match p
                     .local_hop
@@ -3640,7 +3697,7 @@ impl Render for Workspace {
                 {
                     Some(h) if h.eq_ignore_ascii_case(&mihomo_hop_addr) => {
                         format!(
-                            "内置Clash(:{})→{egress_base_label}",
+                            "{builtin_label}(:{})→{egress_base_label}",
                             crate::core::models::MIHOMO_HOP_PORT
                         )
                     }
@@ -3658,7 +3715,7 @@ impl Render for Workspace {
             let hop_dest_short = if hop_direct {
                 "本机直连".to_string()
             } else if using_mihomo_hop {
-                format!("内置Clash(:{})", crate::core::models::MIHOMO_HOP_PORT)
+                format!("{builtin_label}(:{})", crate::core::models::MIHOMO_HOP_PORT)
             } else {
                 format!("本机Clash({hop_raw})")
             };
@@ -3670,7 +3727,7 @@ impl Render for Workspace {
                     .filter(|s| !s.trim().is_empty())
                 {
                     Some(n) => format!(
-                        "内置Clash(:{} · {n})",
+                        "{builtin_label}(:{} · {n})",
                         crate::core::models::MIHOMO_HOP_PORT
                     ),
                     None => hop_dest_short.clone(),
@@ -3866,7 +3923,11 @@ impl Render for Workspace {
                         )
                         .child(preset_btn(
                             "net-preset-mihomo",
-                            "内置Clash-家宽落地",
+                            if self.settings.is_singbox_engine() {
+                                "内置sing-box-家宽落地"
+                            } else {
+                                "内置Clash-家宽落地"
+                            },
                             is_preset_mihomo,
                             NetworkPresetKind::MihomoAllInOne,
                         ))
@@ -3884,7 +3945,11 @@ impl Render for Workspace {
                         ))
                         .child(preset_btn(
                             "net-preset-mihomo-only",
-                            "仅走内置Clash",
+                            if self.settings.is_singbox_engine() {
+                                "仅走内置sing-box"
+                            } else {
+                                "仅走内置Clash"
+                            },
                             is_preset_mihomo_only,
                             NetworkPresetKind::MihomoOnly,
                         ))
@@ -4113,13 +4178,13 @@ impl Render for Workspace {
                                             palette.accent_amber
                                         })
                                         .child(if egress_enabled {
-                                            "代理出口: 开"
+                                            "代理出口: 开".to_string()
                                         } else if hop_direct {
-                                            "代理出口: 关（直连）"
+                                            "代理出口: 关（直连）".to_string()
                                         } else if using_mihomo_hop {
-                                            "代理出口: 关（仅走内置Clash）"
+                                            format!("代理出口: 关（仅走{builtin_label}）")
                                         } else {
-                                            "代理出口: 关（仅走本机Clash）"
+                                            "代理出口: 关（仅走本机Clash）".to_string()
                                         }),
                                 ),
                         )
@@ -4167,12 +4232,12 @@ impl Render for Workspace {
                                                 .unwrap_or("未选节点");
                                             if hop_ok {
                                                 format!(
-                                                    "内置Clash :{} · {node_label}",
+                                                    "{builtin_label} :{} · {node_label}",
                                                     crate::core::models::MIHOMO_HOP_PORT
                                                 )
                                             } else {
                                                 format!(
-                                                    "内置Clash :{} (离线)",
+                                                    "{builtin_label} :{} (离线)",
                                                     crate::core::models::MIHOMO_HOP_PORT
                                                 )
                                             }
