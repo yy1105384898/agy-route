@@ -39,7 +39,7 @@ pub const MIHOMO_HOP_PORT: u16 = 11899;
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yy1105384898/agy-route/releases/latest";
 /// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
-pub const APP_BUILD_ID: &str = "20261214-06";
+pub const APP_BUILD_ID: &str = "20261214-07";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;

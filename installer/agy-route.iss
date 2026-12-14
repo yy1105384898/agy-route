@@ -67,8 +67,24 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName} (opens first-run setup wizard)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: ShouldAutoLaunchSilent
 
 [Code]
+function ShouldAutoLaunchSilent(): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/NOLAUNCH') = 0 then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
 procedure StopRunningAgyRoute();
 var
   ResultCode: Integer;
