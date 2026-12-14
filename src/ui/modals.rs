@@ -6309,7 +6309,7 @@ pub fn render_mihomo_hop_picker_modal(
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.primary_fg)
-                                    .child(if is_cur { "当前前置" } else { "选用" }),
+                                    .child(if is_cur { "✓ 当前在用" } else { "选用" }),
                             ),
                     ),
             );

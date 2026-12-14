@@ -2357,6 +2357,15 @@ impl Workspace {
             .as_ref()
             .and_then(|m| m.enable_egress_after_pick);
         self.mihomo_hop_picker_modal = None;
+        let same_hop = self.settings.is_using_mihomo_hop()
+            && self.settings.mihomo_hop_sub_id == sub_id
+            && self.settings.mihomo_hop_node_name == node_name
+            && enable_egress.map_or(true, |eg| eg == self.settings.proxy_egress_enabled);
+        if same_hop {
+            self.set_toast(ToastKind::Ok, format!("已保持当前内置节点「{node_name}」"));
+            cx.notify();
+            return;
+        }
         self.send_cmd(BackendCmd::SetMihomoHopNodeAndApply {
             sub_id,
             node_name,
@@ -3702,11 +3711,25 @@ impl Render for Workspace {
                                 );
                                 return;
                             }
-                            if preset == NetworkPresetKind::MihomoOnly
-                                && !w.settings.has_mihomo_hop()
-                            {
+                            if preset == NetworkPresetKind::MihomoOnly {
+                                if !w.settings.has_mihomo_hop() {
+                                    w.open_mihomo_hop_picker_modal(
+                                        Some("请选择 1 个稳定节点作为内置 Clash 前置，选完将自动进入「仅走内置Clash」模式：".into()),
+                                        Some(false),
+                                        window,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                let cur_name = w.settings.mihomo_hop_node_name.clone();
+                                w.send_cmd(BackendCmd::ApplyNetworkPreset {
+                                    preset,
+                                    external_addr: Some(ext),
+                                });
                                 w.open_mihomo_hop_picker_modal(
-                                    Some("请选择 1 个稳定节点作为内置 Clash 前置，选完将自动进入「仅走内置Clash」模式：".into()),
+                                    Some(format!(
+                                        "已切入「仅走内置Clash」，当前在用节点为「{cur_name}」；可直接改选其他节点或关闭保持不变："
+                                    )),
                                     Some(false),
                                     window,
                                     cx,
