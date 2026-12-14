@@ -12,6 +12,7 @@ pub mod palette;
 pub mod proxies_view;
 pub mod routing_view;
 pub mod theme;
+pub mod topology;
 pub mod tray;
 pub mod widgets;
 pub mod workspace;

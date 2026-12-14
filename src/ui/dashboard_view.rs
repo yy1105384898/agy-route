@@ -180,18 +180,26 @@ pub fn render(
         .child(kpi_card(
             if egress_enabled { "独立路由" } else { "出站分流" },
             if !egress_enabled && hop_direct {
-                "直连系统网络".to_string()
+                "全部 → 本机直连".to_string()
             } else if !egress_enabled && router_ok {
-                format!(":{} → 前置", ws.ide_router.port)
+                if using_mihomo_hop {
+                    "全部 → 内置Clash".to_string()
+                } else {
+                    "全部 → 本机Clash".to_string()
+                }
             } else if router_ok {
-                format!(":{} 在线", ws.ide_router.port)
+                if ws.settings.ide_route_mode.eq_ignore_ascii_case("global") {
+                    format!("全局落地 · :{}", ws.ide_router.port)
+                } else {
+                    format!("智能分流 · :{}", ws.ide_router.port)
+                }
             } else {
                 format!(":{} 待绑定", ws.ide_router.port)
             },
             if egress_enabled {
                 format!("已绑 {bound_accounts}/{total_accounts} · 累计 {router_conns} 次")
             } else {
-                format!("{fallback_label} · 累计 {router_conns} 次")
+                format!("入口 :{} · 累计 {router_conns} 次", ws.ide_router.port)
             },
             CatalogIcon::ShieldCheck,
             if router_ok {
@@ -311,6 +319,7 @@ pub fn render(
                 .gap(px(16.))
                 .pb(px(12.))
                 .child(kpi_row)
+                .child(crate::ui::topology::render(ws, this, palette, true))
                 .when_some(unmanaged_ide_alert, |el, alert| el.child(alert))
                 .child(middle_row)
                 .child(bottom_section),

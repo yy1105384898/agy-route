@@ -565,6 +565,8 @@ fn privacy_mask_renders_each_tab_and_modal_without_panic(cx: &mut TestAppContext
     win.update(cx, |root, window, cx| {
         let ws = root.view().clone().downcast::<Workspace>().unwrap();
         ws.update(cx, |w, cx| {
+            w.network_topology_expanded = true;
+            w.switch_tab(NavTab::Proxies, window, cx);
             w.close_relay_order_modal(cx);
             w.active_keyring_email = Some("unimported.user@gmail.com".into());
             w.open_onboarding_modal(cx);

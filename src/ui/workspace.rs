@@ -45,7 +45,7 @@ use crate::ui::widgets::{
 };
 use crate::ui::{
     accounts_view, acp_view, dashboard_view, events_settings_view, gemini_bridge_view,
-    ide_enhance_view, mcp_view, mihomo_view, modals, proxies_view, routing_view, theme,
+    ide_enhance_view, mcp_view, mihomo_view, modals, proxies_view, routing_view, theme, topology,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,6 +410,7 @@ pub struct Workspace {
     pub mihomo_selected_sub_id: Option<String>,
     pub mihomo_only_enabled: bool,
     pub mihomo_logs_expanded: bool,
+    pub network_topology_expanded: bool,
 
     pub accounts: Vec<AccountRecord>,
     pub proxies: Vec<ProxyNode>,
@@ -574,6 +575,7 @@ impl Workspace {
             mihomo_selected_sub_id: None,
             mihomo_only_enabled: false,
             mihomo_logs_expanded: false,
+            network_topology_expanded: false,
             accounts: Vec::new(),
             proxies: Vec::new(),
             bridges: Vec::new(),
@@ -3877,6 +3879,8 @@ impl Render for Workspace {
                 )
                 .child({
                     let this_flow_click = this.clone();
+                    let this_topo_toggle = this.clone();
+                    let topo_open = self.network_topology_expanded;
                     let flow_clickable = !hop_ok || egress_enabled || using_mihomo_hop;
                     let flow_action_tag = if !hop_ok {
                         Some("选节点")
@@ -3888,92 +3892,144 @@ impl Render for Workspace {
                         None
                     };
                     h_flex()
-                        .id("net-flow-quick-picker")
                         .min_w_0()
                         .items_center()
                         .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded_lg()
-                        .when(flow_clickable, |el| {
-                            el.cursor_pointer()
-                                .bg(palette.subtle_bg.opacity(0.65))
-                                .border_1()
-                                .border_color(if hop_ok {
-                                    palette.border
-                                } else {
-                                    palette.status_err.opacity(0.45)
-                                })
-                                .hover(|s| s.bg(palette.subtle_bg))
-                                .on_click(move |_, window, cx| {
-                                    let _ = this_flow_click.update(cx, |w, cx| {
-                                        if !hop_ok || !w.settings.proxy_egress_enabled {
-                                            w.open_mihomo_hop_picker_modal(
-                                                Some("选择 1 个订阅节点作为全局前置：".into()),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
-                                            w.open_account_egress_picker_modal(None, window, cx);
-                                        }
-                                    });
-                                })
-                        })
-                        .child(status_dot(
-                            if hop_ok {
-                                palette.status_ok
-                            } else {
-                                palette.status_err
-                            },
-                            hop_ok,
-                            6.,
-                        ))
                         .child(
-                            div()
+                            h_flex()
+                                .id("net-flow-quick-picker")
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if hop_ok {
-                                    palette.text_secondary
-                                } else {
-                                    palette.status_err
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded_lg()
+                                .when(flow_clickable, |el| {
+                                    el.cursor_pointer()
+                                        .bg(palette.subtle_bg.opacity(0.65))
+                                        .border_1()
+                                        .border_color(if hop_ok {
+                                            palette.border
+                                        } else {
+                                            palette.status_err.opacity(0.45)
+                                        })
+                                        .hover(|s| s.bg(palette.subtle_bg))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = this_flow_click.update(cx, |w, cx| {
+                                                if !hop_ok || !w.settings.proxy_egress_enabled {
+                                                    w.open_mihomo_hop_picker_modal(
+                                                        Some("选择 1 个订阅节点作为内置 Clash 中转：".into()),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    w.open_account_egress_picker_modal(None, window, cx);
+                                                }
+                                            });
+                                        })
                                 })
-                                .child(if hop_ok {
-                                    format!("当前流向：{flow_summary}")
-                                } else {
-                                    format!("前置离线：{hop_dest_label}（点此切换前置）")
-                                }),
-                        )
-                        .when_some(flow_action_tag, |el, tag| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(6.))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(if hop_ok {
-                                        palette.card_solid_bg
-                                    } else {
-                                        palette.err_tint
-                                    })
-                                    .border_1()
-                                    .border_color(if hop_ok {
-                                        palette.border_strong
-                                    } else {
-                                        palette.status_err.opacity(0.4)
-                                    })
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if hop_ok {
-                                        palette.text_primary
+                                .child(status_dot(
+                                    if hop_ok {
+                                        palette.status_ok
                                     } else {
                                         palette.status_err
-                                    })
-                                    .child(tag),
-                            )
-                        })
+                                    },
+                                    hop_ok,
+                                    6.,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if hop_ok {
+                                            palette.text_secondary
+                                        } else {
+                                            palette.status_err
+                                        })
+                                        .child(if hop_ok {
+                                            format!("当前流向：{flow_summary}")
+                                        } else {
+                                            format!("前置离线：{hop_dest_label}（点此切换前置）")
+                                        }),
+                                )
+                                .when_some(flow_action_tag, |el, tag| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(if hop_ok {
+                                                palette.card_solid_bg
+                                            } else {
+                                                palette.err_tint
+                                            })
+                                            .border_1()
+                                            .border_color(if hop_ok {
+                                                palette.border_strong
+                                            } else {
+                                                palette.status_err.opacity(0.4)
+                                            })
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if hop_ok {
+                                                palette.text_primary
+                                            } else {
+                                                palette.status_err
+                                            })
+                                            .child(tag),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .id("net-topology-toggle")
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(8.))
+                                .py(px(3.5))
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if topo_open {
+                                    palette.indigo_tint
+                                } else {
+                                    palette.card_solid_bg
+                                })
+                                .border_1()
+                                .border_color(if topo_open {
+                                    palette.accent_indigo.opacity(0.45)
+                                } else {
+                                    palette.border
+                                })
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if topo_open {
+                                    palette.accent_indigo
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_topo_toggle.update(cx, |w, cx| {
+                                        w.network_topology_expanded = !w.network_topology_expanded;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lucide_icon(
+                                    CatalogIcon::Network,
+                                    11.5,
+                                    if topo_open {
+                                        palette.accent_indigo
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                ))
+                                .child("拓扑图"),
+                        )
                 });
 
             let top_controls = h_flex()
@@ -4159,6 +4215,9 @@ impl Render for Workspace {
                 .gap(px(7.))
                 .child(top_controls)
                 .child(preset_bar)
+                .when(self.network_topology_expanded, |el| {
+                    el.child(topology::render(self, &this, &palette, false))
+                })
         };
 
         let main_content: AnyElement = match self.tab {
