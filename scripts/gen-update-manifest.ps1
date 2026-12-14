@@ -15,7 +15,7 @@ param(
   [string]$SetupPath,
   [Parameter(Mandatory = $true)]
   [string]$BaseUrl,
-  [string]$Version = "1.1.0",
+  [string]$Version = "1.2.0",
   [string]$BuildId = (Get-Date -Format "yyyyMMdd-01"),
   [string]$Notes = "修复已知问题并优化使用体验",
   [string]$OutPath = ".\dist\latest.json"

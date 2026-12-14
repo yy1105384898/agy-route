@@ -1140,11 +1140,12 @@ fn create_macos_launcher_bundle(
          \t<key>CFBundlePackageType</key>\n\
          \t<string>APPL</string>\n\
          \t<key>CFBundleShortVersionString</key>\n\
-         \t<string>1.1.0</string>\n\
+         \t<string>{}</string>\n\
          \t<key>LSUIElement</key>\n\
          \t<true/>\n\
          {icon_xml}</dict>\n\
-         </plist>\n"
+         </plist>\n",
+        env!("CARGO_PKG_VERSION")
     );
     std::fs::write(contents.join("Info.plist"), info_plist)?;
 
