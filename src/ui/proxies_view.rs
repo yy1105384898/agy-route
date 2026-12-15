@@ -796,7 +796,15 @@ pub fn render(
                                     div()
                                         .text_size(px(11.))
                                         .text_color(palette.text_secondary)
-                                        .child("已停止全部本地 :109XX 节点桥接，避免与本机 Clash 链式套娃；下方节点配置与历史绑定均已保留，随时可重新开启。"),
+                                        .child(if ws.settings.is_using_mihomo_hop() {
+                                            format!(
+                                                "已停止全部本地 :109XX 账号独立出口，当前全部流量由{} :{} 统一承载；下方节点配置与历史绑定均已保留，随时可重新开启。",
+                                                ws.settings.builtin_hop_short_name(),
+                                                crate::core::models::MIHOMO_HOP_PORT
+                                            )
+                                        } else {
+                                            "已停止全部本地 :109XX 节点桥接，避免与本机 Clash 链式套娃；下方节点配置与历史绑定均已保留，随时可重新开启。".to_string()
+                                        }),
                                 ),
                         ),
                 )
@@ -1102,9 +1110,21 @@ fn render_bridge_card(
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case("HK") || c.eq_ignore_ascii_case("CN"));
     let eff_port = p.effective_port();
+    let egress_enabled = ws.settings.proxy_egress_enabled;
+    let is_active_builtin_hop = ws.settings.is_using_mihomo_hop()
+        && ws.mihomo.hop_active
+        && p.mihomo_ref().is_some_and(|(sid, n)| {
+            sid == ws.settings.mihomo_hop_sub_id.trim()
+                && n == ws.settings.mihomo_hop_node_name.trim()
+        });
+    let standby_by_egress_off = !egress_enabled && !listening && !is_active_builtin_hop;
 
     let dot_color = if !p.enabled || hk_bad {
         palette.status_err
+    } else if is_active_builtin_hop {
+        palette.status_ok
+    } else if standby_by_egress_off {
+        palette.status_idle
     } else if is_hk_cc || !listening {
         palette.status_warn
     } else {
@@ -1135,7 +1155,9 @@ fn render_bridge_card(
     let hop_mismatch = !p.is_mihomo()
         && p.source != "local_proxy"
         && !node_hop.eq_ignore_ascii_case(default_hop);
-    let hop_diff_tag = if node_hop.is_empty() && !default_hop.is_empty() {
+    let hop_diff_tag = if p.is_mihomo() {
+        None
+    } else if node_hop.is_empty() && !default_hop.is_empty() {
         Some("当前节点: 直连（未走全局前置）".to_string())
     } else if !node_hop.is_empty() && !node_hop.eq_ignore_ascii_case(default_hop) {
         Some(format!("当前节点跳板: {node_hop}（与全局不一致）"))
@@ -1145,8 +1167,18 @@ fn render_bridge_card(
 
     let sub_meta = {
         let mut parts = Vec::new();
-        if !p.nature.trim().is_empty() {
-            parts.push(p.nature.trim().to_string());
+        let nature_trim = p.nature.trim();
+        if !nature_trim.is_empty() {
+            let nature_disp = if p.is_mihomo() {
+                if let Some(rest) = nature_trim.strip_prefix("Mihomo · ") {
+                    format!("订阅 · {rest}")
+                } else {
+                    nature_trim.to_string()
+                }
+            } else {
+                nature_trim.to_string()
+            };
+            parts.push(nature_disp);
         }
         parts.push(upstream_masked);
         if let Some(tag) = hop_diff_tag {
@@ -1163,6 +1195,13 @@ fn render_bridge_card(
     let total_b = snap.map(|s| s.bytes_tx + s.bytes_rx).unwrap_or(0);
     let stats_text = if !p.enabled {
         "已停用".to_string()
+    } else if is_active_builtin_hop && !egress_enabled {
+        format!(
+            "全局前置 :{} 运行中（账号出口 :{eff_port} 待机）",
+            crate::core::models::MIHOMO_HOP_PORT
+        )
+    } else if standby_by_egress_off {
+        "账号出口已关 · 待机".to_string()
     } else if p.bridge_mode == BridgeMode::External {
         if listening {
             format!("外部复用 :{eff_port} 在线")
@@ -1208,7 +1247,10 @@ fn render_bridge_card(
                         .flex_1()
                         .child(status_dot(
                             dot_color,
-                            listening && p.enabled && !hk_bad && !is_hk_cc,
+                            (listening || is_active_builtin_hop)
+                                && p.enabled
+                                && !hk_bad
+                                && !is_hk_cc,
                             8.,
                         ))
                         .child(
@@ -1259,6 +1301,25 @@ fn render_bridge_card(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.accent_indigo)
                                     .child(ws.settings.active_kernel_display_name()),
+                            )
+                        })
+                        .when(is_active_builtin_hop, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded_md()
+                                    .bg(palette.ok_tint)
+                                    .border_1()
+                                    .border_color(palette.status_ok.opacity(0.45))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.status_ok)
+                                    .child(format!(
+                                        "全局前置 :{}",
+                                        crate::core::models::MIHOMO_HOP_PORT
+                                    )),
                             )
                         })
                         .when(hk_bad, |el| {
@@ -1490,7 +1551,9 @@ fn render_bridge_card(
                         .min_w_0()
                         .flex_1()
                         .text_size(px(10.5))
-                        .text_color(if !listening && p.enabled {
+                        .text_color(if is_active_builtin_hop && !egress_enabled {
+                            palette.status_ok
+                        } else if !listening && p.enabled && !standby_by_egress_off {
                             palette.status_warn
                         } else {
                             palette.text_faint
@@ -1729,8 +1792,20 @@ fn render_table_view(
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("HK") || c.eq_ignore_ascii_case("CN"));
         let eff_port = p.effective_port();
+        let tbl_egress_enabled = ws.settings.proxy_egress_enabled;
+        let tbl_is_builtin_hop = ws.settings.is_using_mihomo_hop()
+            && ws.mihomo.hop_active
+            && p.mihomo_ref().is_some_and(|(sid, n)| {
+                sid == ws.settings.mihomo_hop_sub_id.trim()
+                    && n == ws.settings.mihomo_hop_node_name.trim()
+            });
+        let tbl_standby = !tbl_egress_enabled && !listening && !tbl_is_builtin_hop;
         let dot_color = if !p.enabled || hk_bad {
             palette.status_err
+        } else if tbl_is_builtin_hop {
+            palette.status_ok
+        } else if tbl_standby {
+            palette.status_idle
         } else if is_hk_cc || !listening {
             palette.status_warn
         } else {
@@ -1790,7 +1865,10 @@ fn render_table_view(
                                 .min_w_0()
                                 .child(status_dot(
                                     dot_color,
-                                    listening && p.enabled && !hk_bad && !is_hk_cc,
+                                    (listening || tbl_is_builtin_hop)
+                                        && p.enabled
+                                        && !hk_bad
+                                        && !is_hk_cc,
                                     7.,
                                 ))
                                 .child(
