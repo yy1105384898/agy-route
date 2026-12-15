@@ -8,7 +8,7 @@ use crate::daemon::BackendCmd;
 use crate::ui::assets::{CatalogIcon, lucide_icon};
 use crate::ui::palette::Palette;
 use crate::ui::widgets::{format_bytes, status_dot, tier_badge};
-use crate::ui::workspace::{AccountViewMode, ProxyFilter, ToastKind, Workspace};
+use crate::ui::workspace::{AccountViewMode, ProxyBindStats, ProxyFilter, ToastKind, Workspace};
 
 /// 代理桥接控制台：双列紧凑卡片网格 + 紧凑表格视图 + 多号拥挤风控预警 + 卡片内一键展开改绑。
 pub fn render(
@@ -32,20 +32,22 @@ pub fn render(
     let count_bound = ws
         .proxies
         .iter()
-        .filter(|p| ws.proxy_bind_count(&p.id) > 0)
+        .filter(|p| ws.proxy_bind_stats(&p.id).active > 0)
         .count();
     let count_crowded = ws
         .proxies
         .iter()
         .filter(|p| {
             !(p.source == "local_proxy" || p.nature.contains("本机代理"))
-                && ws.proxy_bind_count(&p.id) >= 3
+                && ws.proxy_bind_stats(&p.id).active >= 3
         })
         .count();
     let count_free = ws
         .proxies
         .iter()
-        .filter(|p| p.enabled && p.hk_redirected != Some(true) && ws.proxy_bind_count(&p.id) == 0)
+        .filter(|p| {
+            p.enabled && p.hk_redirected != Some(true) && ws.proxy_bind_stats(&p.id).active == 0
+        })
         .count();
     let count_risky = ws
         .proxies
@@ -57,15 +59,18 @@ pub fn render(
         .proxies
         .iter()
         .filter(|p| {
-            let bind_cnt = ws.proxy_bind_count(&p.id);
+            let bind_stats = ws.proxy_bind_stats(&p.id);
             let match_filter = match ws.proxy_filter {
                 ProxyFilter::All => true,
                 ProxyFilter::Healthy => p.enabled && p.hk_redirected != Some(true),
-                ProxyFilter::Bound => bind_cnt > 0,
+                ProxyFilter::Bound => bind_stats.active > 0,
                 ProxyFilter::Crowded => {
-                    !(p.source == "local_proxy" || p.nature.contains("本机代理")) && bind_cnt >= 3
+                    !(p.source == "local_proxy" || p.nature.contains("本机代理"))
+                        && bind_stats.active >= 3
                 }
-                ProxyFilter::Free => p.enabled && p.hk_redirected != Some(true) && bind_cnt == 0,
+                ProxyFilter::Free => {
+                    p.enabled && p.hk_redirected != Some(true) && bind_stats.active == 0
+                }
                 ProxyFilter::Risky => !p.enabled || p.hk_redirected == Some(true),
             };
             if !match_filter {
@@ -400,8 +405,8 @@ pub fn render(
     let filter_label = match cur_filter {
         ProxyFilter::All => "全部",
         ProxyFilter::Healthy => "可用健康",
-        ProxyFilter::Bound => "已绑定",
-        ProxyFilter::Crowded => "多号拥挤 (≥3)",
+        ProxyFilter::Bound => "在用已绑",
+        ProxyFilter::Crowded => "在用拥挤 (≥3)",
         ProxyFilter::Free => "空闲可绑",
         ProxyFilter::Risky => "已拦截 / 停用",
     };
@@ -567,13 +572,13 @@ pub fn render(
                 ))
                 .child(px_menu_item(
                     "px-flt-bound",
-                    "已绑定",
+                    "在用已绑",
                     count_bound,
                     ProxyFilter::Bound,
                 ))
                 .child(px_menu_item(
                     "px-flt-crowded",
-                    "多号拥挤 (≥3)",
+                    "在用拥挤 (≥3)",
                     count_crowded,
                     ProxyFilter::Crowded,
                 ))
@@ -840,25 +845,32 @@ pub fn render(
         )
 }
 
-/// 渲染极简绑定数胶囊：统一中性浅灰，仅在拥挤 ≥3 号时点缀一颗 5.5px 小提示点，告别满屏红黄药丸。
+/// 渲染极简绑定数胶囊：仅按「有效在用号」判断拥挤（≥3 黄点、≥5 红点），若含历史封禁/停用号则以 `在用 X / Y` 区分展示。
 fn render_bind_count_badge(
     proxy_id: &str,
-    bind_cnt: usize,
+    stats: ProxyBindStats,
     is_local_shared: bool,
     expanded: bool,
     this: &Entity<Workspace>,
     palette: &Palette,
 ) -> AnyElement {
-    let label = if bind_cnt == 0 {
+    let arrow = if expanded { "▴" } else { "▾" };
+    let label = if stats.total == 0 {
         "空闲".to_string()
     } else if is_local_shared {
-        format!("共用 {bind_cnt} {}", if expanded { "▴" } else { "▾" })
+        if stats.active == stats.total {
+            format!("共用 {} {arrow}", stats.active)
+        } else {
+            format!("共用 {} / {} {arrow}", stats.active, stats.total)
+        }
+    } else if stats.active == stats.total {
+        format!("在用 {} {arrow}", stats.active)
     } else {
-        format!("已绑 {bind_cnt} {}", if expanded { "▴" } else { "▾" })
+        format!("在用 {} / {} {arrow}", stats.active, stats.total)
     };
-    let dot_opt = if is_local_shared || bind_cnt < 3 {
+    let dot_opt = if is_local_shared || stats.active < 3 {
         None
-    } else if bind_cnt < 5 {
+    } else if stats.active < 5 {
         Some(palette.status_warn)
     } else {
         Some(palette.status_err)
@@ -879,7 +891,7 @@ fn render_bind_count_badge(
         .border_color(palette.border)
         .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if bind_cnt == 0 {
+        .text_color(if stats.active == 0 {
             palette.text_faint
         } else {
             palette.text_secondary
@@ -887,7 +899,7 @@ fn render_bind_count_badge(
         .when_some(dot_opt, |el, c| el.child(status_dot(c, false, 5.5)))
         .child(label);
 
-    if bind_cnt > 0 {
+    if stats.total > 0 {
         pill = pill
             .cursor_pointer()
             .hover(|s| s.opacity(0.85))
@@ -904,14 +916,27 @@ fn render_bind_count_badge(
     pill.into_any_element()
 }
 
-/// 展开后的已绑账号明细面板：列出全部绑定到此节点的账号，点任意账号直达管理弹窗改绑出口。
+/// 展开后的已绑账号明细面板：在用账号排前、异常/封禁/停用排后，支持一键解绑已封禁/停用账号。
 fn render_expanded_occupants(
     ws: &Workspace,
     proxy_id: &str,
+    stats: ProxyBindStats,
     occupants: &[&AccountRecord],
     this: &Entity<Workspace>,
     palette: &Palette,
 ) -> AnyElement {
+    let summary_text = if stats.inactive() == 0 {
+        format!("在用 {} 个账号", stats.active)
+    } else {
+        format!(
+            "在用 {} · 停用/异常 {}（共 {}）",
+            stats.active,
+            stats.inactive(),
+            stats.total
+        )
+    };
+    let pid_clean = proxy_id.to_string();
+    let this_clean = this.clone();
     let mut panel = v_flex()
         .w_full()
         .p(px(8.))
@@ -925,19 +950,47 @@ fn render_expanded_occupants(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_secondary)
-                        .child(format!("已绑定 {} 个账号", occupants.len())),
-                ),
+                        .child(summary_text),
+                )
+                .when(stats.cleanable_dead > 0, |el| {
+                    let dead_n = stats.cleanable_dead;
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("px-clean-dead-{proxy_id}")))
+                            .flex_shrink_0()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded_md()
+                            .bg(palette.card_solid_bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(palette.border_strong).bg(palette.subtle_bg))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_click(move |_, _, cx| {
+                                let p = pid_clean.clone();
+                                let _ = this_clean.update(cx, |w, _| {
+                                    w.send_cmd(BackendCmd::UnbindDeadAccountsOnProxy(p));
+                                });
+                            })
+                            .child(format!("解绑封禁/停用 ({dead_n})")),
+                    )
+                }),
         );
 
     for acc in occupants {
         let aid = acc.id.clone();
         let this_open = this.clone();
         let issue = acc.quota.as_ref().and_then(|q| q.short_issue_badge());
+        let is_dead = acc.disabled || acc.quota.as_ref().is_some_and(|q| q.is_banned());
         panel = panel.child(
             h_flex()
                 .id(SharedString::from(format!("px-occ-{proxy_id}-{}", acc.id)))
@@ -948,6 +1001,7 @@ fn render_expanded_occupants(
                 .bg(palette.card_solid_bg)
                 .border_1()
                 .border_color(palette.border)
+                .when(is_dead, |el| el.opacity(0.68))
                 .items_center()
                 .justify_between()
                 .gap(px(6.))
@@ -970,7 +1024,7 @@ fn render_expanded_occupants(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if acc.disabled {
+                                .text_color(if is_dead {
                                     palette.text_faint
                                 } else {
                                     palette.text_primary
@@ -992,15 +1046,24 @@ fn render_expanded_occupants(
                             )
                         })
                         .when_some(issue, |el, badge| {
+                            let is_warn = badge == "需验证" || badge == "地区受限";
                             el.child(
                                 div()
                                     .flex_shrink_0()
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded_full()
-                                    .bg(palette.err_tint)
+                                    .bg(if is_warn {
+                                        palette.warn_tint
+                                    } else {
+                                        palette.err_tint
+                                    })
                                     .text_size(px(9.5))
-                                    .text_color(palette.status_err)
+                                    .text_color(if is_warn {
+                                        palette.status_warn
+                                    } else {
+                                        palette.status_err
+                                    })
                                     .child(badge),
                             )
                         }),
@@ -1030,8 +1093,8 @@ fn render_bridge_card(
     let listening = snap.map(|s| s.listening).unwrap_or(false);
     let probing = ws.probing_proxies.contains(&p.id);
     let occupants = ws.occupants_for_proxy(&p.id);
-    let bind_cnt = occupants.len();
-    let expanded = ws.expanded_proxy_bindings.contains(&p.id) && bind_cnt > 0;
+    let bind_stats = ws.proxy_bind_stats(&p.id);
+    let expanded = ws.expanded_proxy_bindings.contains(&p.id) && bind_stats.total > 0;
 
     let hk_bad = p.hk_redirected == Some(true);
     let is_hk_cc = p
@@ -1234,7 +1297,7 @@ fn render_bridge_card(
                 )
                 .child(render_bind_count_badge(
                     &p.id,
-                    bind_cnt,
+                    bind_stats,
                     p.source == "local_proxy" || p.nature.contains("本机代理"),
                     expanded,
                     this,
@@ -1299,7 +1362,9 @@ fn render_bridge_card(
         })
         // 按需展开的全部已绑账号清单（点击绑定胶囊触发）
         .when(expanded, |el| {
-            el.child(render_expanded_occupants(ws, &p.id, &occupants, this, palette))
+            el.child(render_expanded_occupants(
+                ws, &p.id, bind_stats, &occupants, this, palette,
+            ))
         })
         // 节点跳板与当前全局前置不一致时，直接亮出醒目警告与一键对齐按钮
         .when(hop_mismatch, |el| {
@@ -1656,8 +1721,8 @@ fn render_table_view(
         let listening = snap.map(|s| s.listening).unwrap_or(false);
         let probing = ws.probing_proxies.contains(&p.id);
         let occupants = ws.occupants_for_proxy(&p.id);
-        let bind_cnt = occupants.len();
-        let expanded = ws.expanded_proxy_bindings.contains(&p.id) && bind_cnt > 0;
+        let bind_stats = ws.proxy_bind_stats(&p.id);
+        let expanded = ws.expanded_proxy_bindings.contains(&p.id) && bind_stats.total > 0;
         let hk_bad = p.hk_redirected == Some(true);
         let is_hk_cc = p
             .country_code
@@ -1849,7 +1914,7 @@ fn render_table_view(
                                 .items_center()
                                 .child(render_bind_count_badge(
                                     &p.id,
-                                    bind_cnt,
+                                    bind_stats,
                                     p.source == "local_proxy" || p.nature.contains("本机代理"),
                                     expanded,
                                     this,
@@ -2027,7 +2092,9 @@ fn render_table_view(
                         div()
                             .px(px(14.))
                             .pb(px(10.))
-                            .child(render_expanded_occupants(ws, &p.id, &occupants, this, palette)),
+                            .child(render_expanded_occupants(
+                                ws, &p.id, bind_stats, &occupants, this, palette,
+                            )),
                     )
                 }),
         );

@@ -15,7 +15,7 @@ use crate::daemon::BackendCmd;
 use crate::ui::assets::{CatalogIcon, lucide_icon};
 use crate::ui::palette::Palette;
 use crate::ui::widgets::{status_dot, toggle_switch};
-use crate::ui::workspace::{NavTab, ToastKind, Workspace};
+use crate::ui::workspace::{NavTab, SettingsSection, ToastKind, Workspace};
 
 pub fn render(
     ws: &Workspace,
@@ -600,17 +600,29 @@ pub fn render(
             )
     };
 
-    // 6. 代码片段 Tab（社区热门客户端 + 启动命令 + AI 配置词）
+    // 6. 代码片段 Tab（社区热门客户端 + Remote SSH + 启动命令 + AI 配置词）
+    let remote_ssh_snippet = "# 1. 本机加密导出同步包并传至 Linux VPS / ARM64 平板\n\
+agy-route-cli bundle export ./sync.agybundle\n\
+scp ./sync.agybundle user@your-linux-host:~/\n\
+\n\
+# 2. 远端导入并按需启动无头代理守护（也可省略 daemon，acp 会按需内嵌桥接）\n\
+ssh user@your-linux-host \"agy-route-cli bundle import ~/sync.agybundle && agy-route-cli acp-test\"\n\
+\n\
+# 3. 本地 T3 Code / Zed / OpenClaw 经 SSH 透传 stdio 操控远端 2ACP\n\
+ssh -T -o BatchMode=yes user@your-linux-host \"agy-route-cli acp\""
+        .to_string();
     let snippet_tabs = [
         ("T3 Code", ws.acp_config.t3code_snippet.clone()),
         ("OpenClaw / acpx", ws.acp_config.acpx_snippet.clone()),
         ("Zed", ws.acp_config.zed_snippet.clone()),
+        ("Remote SSH", remote_ssh_snippet),
         ("启动命令", ws.acp_config.command_line_preview.clone()),
         ("AI 配置词", ws.acp_config.ai_setup_prompt.clone()),
     ];
     let active_snip_idx = ws.acp_snippet_tab.min(snippet_tabs.len() - 1);
     let active_snip_text = snippet_tabs[active_snip_idx].1.clone();
     let this_copy_snip = this.clone();
+    let this_open_sync = this.clone();
 
     let mut snip_tab_bar = h_flex().flex_wrap().items_center().gap(px(4.));
     for (idx, (label, _)) in snippet_tabs.iter().enumerate() {
@@ -1218,30 +1230,65 @@ pub fn render(
                         .child(snip_tab_bar)
                         .child(
                             h_flex()
-                                .id("acp-copy-active-snip")
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap(px(5.))
-                                .px(px(10.))
-                                .py(px(4.5))
-                                .rounded_lg()
-                                .bg(palette.card_solid_bg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.subtle_bg))
-                                .text_size(px(11.))
-                                .text_color(palette.text_secondary)
-                                .on_click(move |_, _, cx| {
-                                    let s = active_snip_text.clone();
-                                    let _ = this_copy_snip.update(cx, |w, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(s));
-                                        w.set_toast(ToastKind::Ok, "已复制");
-                                        cx.notify();
-                                    });
-                                })
-                                .child(lucide_icon(CatalogIcon::Copy, 11.5, palette.text_muted))
-                                .child("复制"),
+                                .gap(px(6.))
+                                .child(
+                                    h_flex()
+                                        .id("acp-jump-sync-bundle")
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .px(px(10.))
+                                        .py(px(4.5))
+                                        .rounded_lg()
+                                        .bg(palette.indigo_tint)
+                                        .border_1()
+                                        .border_color(palette.accent_indigo.opacity(0.35))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.subtle_bg))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.accent_indigo)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = this_open_sync.update(cx, |w, cx| {
+                                                w.settings_section = SettingsSection::Sync;
+                                                w.switch_tab(NavTab::Settings, window, cx);
+                                            });
+                                        })
+                                        .child(lucide_icon(
+                                            CatalogIcon::RefreshCw,
+                                            11.,
+                                            palette.accent_indigo,
+                                        ))
+                                        .child("跨端同步"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .id("acp-copy-active-snip")
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .px(px(10.))
+                                        .py(px(4.5))
+                                        .rounded_lg()
+                                        .bg(palette.card_solid_bg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.subtle_bg))
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .on_click(move |_, _, cx| {
+                                            let s = active_snip_text.clone();
+                                            let _ = this_copy_snip.update(cx, |w, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(s));
+                                                w.set_toast(ToastKind::Ok, "已复制");
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(lucide_icon(CatalogIcon::Copy, 11.5, palette.text_muted))
+                                        .child("复制"),
+                                ),
                         ),
                 )
                 .child(

@@ -225,6 +225,16 @@ agy-route-cli ide doctor              # Run full environment diagnostics
 agy-route-cli ide next --dry-run      # Preview next relay candidate
 agy-route-cli ide shortcut install    # Install/repair desktop launcher shortcut
 agy-route-cli autostart on            # Enable silent minimized startup
+
+# Cross-platform encrypted sync bundle (Windows / macOS / Linux)
+agy-route-cli bundle export ./sync.agybundle --passphrase <passphrase>
+agy-route-cli bundle inspect ./sync.agybundle
+agy-route-cli bundle import ./sync.agybundle --passphrase <passphrase>
+
+# Linux headless daemon & 256-bit key-authenticated Web Console (auto-generates 256-bit key on first boot, remembers trusted devices)
+agy-route-cli daemon --web 0.0.0.0:18922
+agy-route-cli daemon reset-web-key --revoke-devices   # Rotate key and revoke all trusted devices
+agy-route-cli daemon print-systemd --web
 ```
 
 </details>
@@ -240,6 +250,9 @@ cargo test
 
 # 2. Build release binaries (GUI + CLI)
 cargo build --release
+
+# 2b. Linux headless build (zero GUI/X11/OpenSSL deps, includes 2ACP + built-in Web Console)
+cargo build --release --no-default-features --bin agy-route-cli
 
 # 3a. Package macOS .app bundle, .dmg disk image & portable ZIP
 ./scripts/package-macos.sh
@@ -275,8 +288,8 @@ A: Closing the window minimizes `agy-route` to the system tray to keep `:18921` 
 **Q: What happens if multiple accounts share one proxy node?**  
 A: It is supported, though dedicated exits are recommended for primary accounts. Nodes bound to `≥ 3` accounts are flagged as **Crowded** in the Proxies view so you can expand and rebind accounts quickly.
 
-**Q: Can I move the portable folder or migrate to another PC?**  
-A: Moving the portable folder on the same machine is seamless — startup self-healing refreshes shortcuts, autostart, and CLI paths automatically. When moving to a different PC, re-import proxies and sign in again since stored credentials are encrypted with machine/user-bound Windows DPAPI keys.
+**Q: Can I move the portable folder or migrate to another PC / Linux host?**  
+A: Moving the portable folder on the same machine is seamless — startup self-healing refreshes shortcuts, autostart, and CLI paths automatically. To migrate across machines or operating systems, export an encrypted sync bundle via `agy-route-cli bundle export ./sync.agybundle` (PBKDF2 600k + AES-256-GCM) and run `agy-route-cli bundle import ./sync.agybundle` on the target host (cross-OS imports automatically remap incompatible local proxy hops).
 
 ---
 
@@ -289,7 +302,13 @@ A: Moving the portable folder on the same machine is seamless — startup self-h
   - **Antigravity 2.39.0+ Compatibility**: Pure-Rust CDP Scope Bridge supporting closed-bundle frontend injection.
   - **Anti-Correlation & Fail-Closed Hardening**: HTTP/2 + `gzip`/`brotli` client stack, removal of default static `"hi"` probe on switch/refresh, cold-switch Electron tracking-state cleanup (preserving `User/` & extensions), `--host-resolver-rules` + `NODE_USE_ENV_PROXY=1`, Google regional ccTLD split guardrails + active connection reset on mode change, credential-free Google TLS preflight, single-instance & hot-switch guardrails, and Camoufox region-sync on proxy rebind.
   - **UX & Ecosystem**: Model-capability filter & anti-same-IP Smart Arrange, one-click privacy masking (`Ctrl/Cmd+Shift+M`), Gemini Web Bridge ([manual](./docs/web-bridge-manual.md)), and one-click **Cockpit Tools / Antigravity Tools** account import.
-- [ ] **Ongoing**: Enhanced routing diagnostics, usage analytics, and community-requested improvements.
+- [x] **v1.1.1 — Linux Headless + Cross-Platform Sync + Quality-of-Life & Compatibility Fixes**:
+  - **Linux Headless Daemon & Built-In Secure Web Console**: Zero-GUI `--no-default-features` builds (`x86_64` & `arm64`), native Linux AES-256-GCM credential storage, and embedded responsive Web Console (`daemon --web`) with zero-plaintext 256-bit access keys, persistent trusted-device binding & remote revocation, online key rotation, reverse-proxy client IP exponential backoff rate limiting, same-origin CSRF/CSP guardrails, public no-auth block, and ACP / Remote SSH snippets.
+  - **Cross-Platform Encrypted Sync Bundle (`.agybundle`)**: PBKDF2 (600k) + AES-256-GCM migration of proxies, OAuth credentials, device profiles, and relay order via Desktop GUI (`Settings → Cross-Device Sync`), Web Console, and CLI, with automatic cross-OS local-hop remapping.
+  - **Gemini Web Bridge Custom Reverse Proxy Mode**: Bring-Your-Own-VPS HTTPS domain support (no `cloudflared` required, optional client-side `ssh -N -R` forwarding, end-to-end `/mcp` probe, and read-only Caddy/Nginx/frpc templates).
+  - **Account & Proxy Quality-of-Life**: Per-account credential export ([#4](https://github.com/weidu12123/agy-route/issues/4)), one-click deep ban probe on account cards & table rows, starred accounts & one-click Google region-change link, TOS unban re-probe, active vs. dead proxy load split + unbind-dead, and smart proxy paste import.
+  - **Compatibility & Stability**: Adapted frontend injection to Antigravity `2.41.1+` (`CompactTooltip` 3-tier fallback matching) and fixed CDP hot-retry deadlock on stale compatibility errors.
+- [ ] **Ongoing**: Native Linux Desktop integration & testing (Keyring / file dialogs / tray), enhanced routing diagnostics, and community-requested improvements.
 
 ---
 

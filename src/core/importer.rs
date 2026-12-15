@@ -333,14 +333,33 @@ pub fn import_proxies_from_text(
             if l.is_empty() || l.starts_with('#') {
                 continue;
             }
-            let (name, url) = if let Some((n, u)) = l.split_once('|') {
-                (n.trim().to_string(), u.trim().to_string())
+            // 仅当 `|` 左侧不包含协议且右侧看似代理串时当作 `name|url`；避免误拆 `host|port|user|pass`
+            let (explicit_name, url_raw) = if let Some((n, u)) = l.split_once('|') {
+                if !n.contains("://") && !u.contains('|') && (u.contains("://") || u.contains(':')) {
+                    (Some(n.trim().to_string()), u.trim().to_string())
+                } else {
+                    (None, l.to_string())
+                }
             } else {
-                (format!("proxy-{}", idx + 1), l.to_string())
+                (None, l.to_string())
             };
+            let parsed_opt = parse_upstream_url(&url_raw).ok();
+            let name = explicit_name
+                .filter(|s| !s.is_empty())
+                .or_else(|| parsed_opt.as_ref().and_then(|p| p.remark.clone()))
+                .unwrap_or_else(|| {
+                    parsed_opt
+                        .as_ref()
+                        .map(|p| format!("{}-{}", p.host, p.port))
+                        .unwrap_or_else(|| format!("proxy-{}", idx + 1))
+                });
+            let canonical_url = parsed_opt
+                .as_ref()
+                .map(|p| p.to_canonical_url())
+                .unwrap_or(url_raw);
             candidates.push((
                 name,
-                url,
+                canonical_url,
                 default_hop.filter(|s| !s.trim().is_empty()).map(str::to_string),
                 None,
                 "manual",
@@ -352,17 +371,19 @@ pub fn import_proxies_from_text(
     let mut skipped = 0usize;
 
     for (name, url, hop, ext_port, src) in candidates {
-        if parse_upstream_url(&url).is_err() {
+        let Ok(parsed) = parse_upstream_url(&url) else {
             warnings.push(format!("跳过无效代理格式: {name}"));
             skipped += 1;
             continue;
-        }
-        if existing_upstreams.contains(url.trim()) {
+        };
+        let canonical = parsed.to_canonical_url();
+        if existing_upstreams.contains(canonical.trim()) || existing_upstreams.contains(url.trim()) {
             skipped += 1;
             continue;
         }
         let port = alloc_port()?;
-        let risk = detect_risky_upstream(&url, &name, false);
+        let risk = detect_risky_upstream(&canonical, &name, false);
+        let url = canonical;
         let enabled = risk.is_none();
         let notes = risk.unwrap_or("").to_string();
         if let Some(msg) = risk {
@@ -1536,6 +1557,7 @@ pub fn commit_imported_accounts(
                 last_used_at: None,
                 notes: item.notes.unwrap_or_default(),
                 cli_alias: String::new(),
+                starred: false,
             };
             store.upsert_account(&rec)?;
             added += 1;
@@ -1587,9 +1609,158 @@ pub fn import_single_refresh_token(
         last_used_at: None,
         notes: String::new(),
         cli_alias: String::new(),
+        starred: false,
     };
     store.upsert_account(&rec)?;
     Ok(rec)
+}
+
+/// 账号凭证导出格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportCredentialFormat {
+    /// 标准 JSON（兼容 agy-route / Antigravity Tools / Cockpit Tools 直接再导入）
+    Json,
+    /// `email----refresh_token` 分隔行文本（轻量通用）
+    Delimited,
+    /// 仅 `refresh_token`（单号纯 token，多号每行一条）
+    RefreshTokenOnly,
+}
+
+impl ExportCredentialFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Delimited => "delimited",
+            Self::RefreshTokenOnly => "refresh_token",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "delimited" | "txt" | "lines" => Self::Delimited,
+            "refresh_token" | "rt" | "token" => Self::RefreshTokenOnly,
+            _ => Self::Json,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Json => "标准 JSON",
+            Self::Delimited => "邮箱----RT",
+            Self::RefreshTokenOnly => "仅 Refresh Token",
+        }
+    }
+
+    pub fn file_ext(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Delimited | Self::RefreshTokenOnly => "txt",
+        }
+    }
+
+    pub fn dialog_filter(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Json => ("JSON 凭证文件 (*.json)", "*.json"),
+            Self::Delimited | Self::RefreshTokenOnly => ("文本凭证文件 (*.txt)", "*.txt"),
+        }
+    }
+}
+
+/// 将指定账号列表序列化为通用可再导入的凭证文本。
+///
+/// 仅包含长期 OAuth `refresh_token` 与必要账号元数据（不含短期 `access_token` / `id_token` 与本机绝对路径），
+/// 导出的标准 JSON 可直接被 `agy-route`、Antigravity Tools、Cockpit Tools 无损导入。
+pub fn format_accounts_credentials(
+    accounts: &[&AccountRecord],
+    format: ExportCredentialFormat,
+) -> Result<String> {
+    let valid: Vec<&AccountRecord> = accounts
+        .iter()
+        .copied()
+        .filter(|a| !a.token.refresh_token.trim().is_empty())
+        .collect();
+    if valid.is_empty() {
+        bail!("所选账号缺少有效的 refresh_token，无可导出凭据");
+    }
+
+    match format {
+        ExportCredentialFormat::Json => {
+            let build_entry = |acc: &AccountRecord| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("email".into(), Value::String(acc.email.clone()));
+                if let Some(ref name) = acc.name {
+                    if !name.trim().is_empty() {
+                        obj.insert("name".into(), Value::String(name.clone()));
+                    }
+                }
+                obj.insert(
+                    "refresh_token".into(),
+                    Value::String(acc.token.refresh_token.clone()),
+                );
+                if let Some(ref pid) = acc.token.project_id {
+                    if !pid.trim().is_empty() {
+                        obj.insert("project_id".into(), Value::String(pid.clone()));
+                    }
+                }
+                if let Some(ref ck) = acc.token.oauth_client_key {
+                    if !ck.trim().is_empty() {
+                        obj.insert("oauth_client_key".into(), Value::String(ck.clone()));
+                    }
+                }
+                if !acc.notes.trim().is_empty() {
+                    obj.insert("notes".into(), Value::String(acc.notes.clone()));
+                }
+                if let Ok(dp) = serde_json::to_value(&acc.device_profile) {
+                    obj.insert("device_profile".into(), dp);
+                }
+                Value::Object(obj)
+            };
+            let payload = if valid.len() == 1 {
+                build_entry(valid[0])
+            } else {
+                Value::Array(valid.iter().map(|a| build_entry(a)).collect())
+            };
+            Ok(serde_json::to_string_pretty(&payload)?)
+        }
+        ExportCredentialFormat::Delimited => Ok(valid
+            .iter()
+            .map(|a| format!("{}----{}", a.email.trim(), a.token.refresh_token.trim()))
+            .collect::<Vec<_>>()
+            .join("\n")),
+        ExportCredentialFormat::RefreshTokenOnly => Ok(valid
+            .iter()
+            .map(|a| a.token.refresh_token.trim().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")),
+    }
+}
+
+/// 生成干净安全的默认导出文件名（仅保留 ASCII 字母/数字/下划线/短横线）。
+pub fn suggest_export_filename(
+    accounts: &[&AccountRecord],
+    format: ExportCredentialFormat,
+) -> String {
+    let ext = format.file_ext();
+    if accounts.len() == 1 {
+        let raw_stem = accounts[0].short_label();
+        let safe: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(36)
+            .collect();
+        let stem = safe.trim_matches('_');
+        let stem = if stem.is_empty() { "account" } else { stem };
+        format!("agy-route-{stem}.{ext}")
+    } else {
+        let day = chrono::Local::now().format("%Y%m%d");
+        format!("agy-route-accounts-{}-{day}.{ext}", accounts.len())
+    }
 }
 
 /// 从用户粘贴的任意常见格式中提取 `refresh_token`：
@@ -2054,5 +2225,94 @@ mod tests {
             "1//0gJSONTOKEN1234567890"
         );
         assert!(extract_refresh_token_input("not a valid token").is_err());
+    }
+
+    #[test]
+    fn export_credentials_formats_roundtrip_cleanly() {
+        let a1 = AccountRecord {
+            id: "acc-1".into(),
+            email: "alpha@example.com".into(),
+            name: Some("Alpha".into()),
+            token: OAuthToken {
+                access_token: "ya29.ephemeral_should_not_export".into(),
+                refresh_token: "1//0gEXPORT_TOKEN_ALPHA_123456".into(),
+                expiry_timestamp: 1_800_000_000,
+                id_token: Some("id-secret".into()),
+                project_id: Some("proj-alpha".into()),
+                oauth_client_key: Some("antigravity_enterprise".into()),
+            },
+            bound_proxy_id: None,
+            browser_profile_dir: Some("/local/private/path".into()),
+            device_profile: DeviceProfile::generate(),
+            quota: None,
+            disabled: false,
+            disabled_reason: None,
+            created_at: 1_700_000_000,
+            last_used_at: None,
+            notes: "主力号".into(),
+            cli_alias: "main".into(),
+            starred: true,
+        };
+        let a2 = AccountRecord {
+            id: "acc-2".into(),
+            email: "beta@example.com".into(),
+            token: OAuthToken {
+                refresh_token: "1//0gEXPORT_TOKEN_BETA_654321".into(),
+                ..a1.token.clone()
+            },
+            cli_alias: String::new(),
+            ..a1.clone()
+        };
+
+        // 1. 单号 JSON：不含短期 access_token / 本机路径，且可 100% 无损回读
+        let single_json =
+            format_accounts_credentials(&[&a1], ExportCredentialFormat::Json).unwrap();
+        assert!(!single_json.contains("ya29.ephemeral_should_not_export"));
+        assert!(!single_json.contains("/local/private/path"));
+        let parsed_single = parse_accounts_from_json_str(&single_json).unwrap();
+        assert_eq!(parsed_single.len(), 1);
+        assert_eq!(parsed_single[0].email, "alpha@example.com");
+        assert_eq!(
+            parsed_single[0].token.refresh_token,
+            "1//0gEXPORT_TOKEN_ALPHA_123456"
+        );
+        assert_eq!(
+            parsed_single[0].token.project_id.as_deref(),
+            Some("proj-alpha")
+        );
+        assert_eq!(parsed_single[0].notes.as_deref(), Some("主力号"));
+
+        // 2. 多号 JSON + 分隔行均可无损回读
+        let batch_json =
+            format_accounts_credentials(&[&a1, &a2], ExportCredentialFormat::Json).unwrap();
+        let parsed_batch = parse_accounts_from_json_str(&batch_json).unwrap();
+        assert_eq!(parsed_batch.len(), 2);
+
+        let delimited =
+            format_accounts_credentials(&[&a1, &a2], ExportCredentialFormat::Delimited).unwrap();
+        let parsed_delim = parse_accounts_from_text_report(&delimited, None)
+            .unwrap()
+            .accounts;
+        assert_eq!(parsed_delim.len(), 2);
+        assert_eq!(
+            parsed_delim[1].token.refresh_token,
+            "1//0gEXPORT_TOKEN_BETA_654321"
+        );
+
+        // 3. 仅 Refresh Token 可被直录提取器识别
+        let rt_only =
+            format_accounts_credentials(&[&a1], ExportCredentialFormat::RefreshTokenOnly).unwrap();
+        assert_eq!(rt_only, "1//0gEXPORT_TOKEN_ALPHA_123456");
+        assert_eq!(extract_refresh_token_input(&rt_only).unwrap(), rt_only);
+
+        // 4. 默认文件名清理安全
+        assert_eq!(
+            suggest_export_filename(&[&a1], ExportCredentialFormat::Json),
+            "agy-route-main.json"
+        );
+        assert!(
+            suggest_export_filename(&[&a1, &a2], ExportCredentialFormat::Delimited)
+                .starts_with("agy-route-accounts-2-")
+        );
     }
 }

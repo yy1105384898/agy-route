@@ -44,16 +44,12 @@ use crate::core::browser::{
 };
 use crate::core::discovery::{
     DetectedInstall, detect_antigravity, pick_executable_dialog, pick_folder_dialog,
-    save_file_dialog,
-};
-use crate::core::exporter::{
-    ExportFormat, ExportScope, default_export_filename, filter_accounts_for_export,
-    serialize_accounts_export, write_accounts_export_file,
 };
 use crate::core::fingerprint::restore_baseline;
 use crate::core::gemini_bridge::{
-    GeminiBridgeSnapshot, GeminiBridgeSupervisor, add_bridge_workspace, approve_pairing_code,
-    detect_firefox_addon_dir, install_or_repair_components, remove_bridge_workspace,
+    GeminiBridgeProbeReport, GeminiBridgeSnapshot, GeminiBridgeSupervisor, add_bridge_workspace,
+    approve_pairing_code, detect_firefox_addon_dir, install_or_repair_components,
+    probe_bridge_endpoint, remove_bridge_workspace,
 };
 use crate::core::mihomo::{
     MihomoSupervisor, delete_subscription_and_cleanup, disable_subscription_node_proxy,
@@ -91,7 +87,7 @@ use crate::core::process::{
 };
 use crate::core::quota::{
     BanProbeResult, StatusChangeAlert, detect_account_status_change,
-    fetch_single_account_quota_light_via_target, fetch_single_account_quota_via_target,
+    fetch_single_account_quota_light_via_target, fetch_single_account_quota_with_options,
     probe_single_account_ban_via_target, select_due_accounts_for_refresh,
 };
 use crate::core::storage::Store;
@@ -144,12 +140,6 @@ pub enum BackendCmd {
     SetPrivacyMask(bool),
     /// 一键开启或关闭账号代理出口（关闭时立即停止 :109XX 节点桥接并热切换 :18921 走前置代理与现存分流规则）
     SetProxyEgressEnabled(bool),
-    /// 弹出系统保存对话框导出账号明文凭证（支持指定账号列表或按范围导出）
-    ExportAccountsToFile {
-        account_ids: Option<Vec<String>>,
-        format: ExportFormat,
-        scope: ExportScope,
-    },
     UpsertProxy(ProxyNode),
     /// 一键基于本机代理（Clash / FlClash / v2rayN / Xray 等）创建或复用托管代理桥接节点，降低无独立 IP 用户的上手门槛
     CreateLocalProxyNode {
@@ -163,10 +153,16 @@ pub enum BackendCmd {
         account_id: String,
         proxy_id: Option<String>,
     },
+    /// 一键解绑指定代理节点上已停用或 TOS 永久封禁的失效账号（仅解绑出口，不删除账号）
+    UnbindDeadAccountsOnProxy(String),
     DeleteAccount(String),
     ToggleAccountDisabled {
         account_id: String,
         disabled: bool,
+    },
+    ToggleAccountStarred {
+        account_id: String,
+        starred: bool,
     },
     UpdateAccountNotes {
         account_id: String,
@@ -265,6 +261,19 @@ pub enum BackendCmd {
     VerifyAccountInBrowser(String),
     ImportAccountsPath(PathBuf),
     ImportAccountsText(String),
+    ExportAccountsToFile {
+        account_ids: Vec<String>,
+        format: crate::core::importer::ExportCredentialFormat,
+    },
+    ExportSyncBundle {
+        passphrase: String,
+        with_browser_profiles: bool,
+    },
+    ImportSyncBundle {
+        passphrase: String,
+        replace: bool,
+        sync_local_hop: bool,
+    },
     CaptureSystemKeyring,
     ImportSingleToken {
         email: String,
@@ -274,6 +283,7 @@ pub enum BackendCmd {
     RestoreBaseline,
     StartGeminiBridgeTunnel,
     StopGeminiBridgeTunnel,
+    ProbeGeminiBridgeEndpoint,
     InstallOrRepairGeminiBridge,
     ApproveGeminiBridgeCode(String),
     AddGeminiBridgeWorkspace {
@@ -442,6 +452,8 @@ pub enum BackendEvent {
         mihomo: MihomoStatusSnapshot,
     },
     AcpSelfTestDone(crate::core::models::AcpSelfTestReport),
+    GeminiBridgeProbeDone(GeminiBridgeProbeReport),
+    SyncBundleFinished,
     CamoufoxInstallProgress(CamoufoxInstallProgress),
     ProxyProbed(ProbeResult),
     OAuthReady {
@@ -2340,81 +2352,6 @@ async fn run_backend_loop(
                     }
                 }
             }
-            BackendCmd::ExportAccountsToFile {
-                account_ids,
-                format,
-                scope,
-            } => {
-                let st = store.clone();
-                let tx = evt_tx.clone();
-                tokio::spawn(async move {
-                    let res: Result<Option<String>> = async {
-                        let all = st.list_accounts()?;
-                        let selected: Vec<AccountRecord> = match account_ids {
-                            Some(ids) => {
-                                let id_set: HashSet<String> = ids.into_iter().collect();
-                                let picked: Vec<AccountRecord> = all
-                                    .into_iter()
-                                    .filter(|a| id_set.contains(&a.id))
-                                    .collect();
-                                filter_accounts_for_export(&picked, scope)
-                            }
-                            None => filter_accounts_for_export(&all, scope),
-                        };
-                        if selected.is_empty() {
-                            anyhow::bail!("没有符合条件的有效账号凭证可导出");
-                        }
-                        let single_email = if selected.len() == 1 {
-                            Some(selected[0].email.clone())
-                        } else {
-                            None
-                        };
-                        let content = serialize_accounts_export(&selected, format)?;
-                        let count = selected.len();
-                        let default_name =
-                            default_export_filename(format, single_email.as_deref());
-                        let (title, filter_label, pattern, ext) = match format {
-                            ExportFormat::Json => (
-                                "导出账号凭证 (JSON)",
-                                "JSON 文件 (*.json)",
-                                "*.json",
-                                "json",
-                            ),
-                            ExportFormat::RefreshTokenText => (
-                                "导出账号凭证 (文本)",
-                                "文本文件 (*.txt)",
-                                "*.txt",
-                                "txt",
-                            ),
-                        };
-                        let picked_path = tokio::task::spawn_blocking(move || {
-                            save_file_dialog(title, &default_name, filter_label, pattern, ext)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        let Some(path) = picked_path else {
-                            return Ok(None);
-                        };
-                        write_accounts_export_file(&path, &content)?;
-                        Ok(Some(format!(
-                            "已导出 {count} 个账号凭证（{}）至 {}",
-                            format.as_str().to_uppercase(),
-                            path.display()
-                        )))
-                    }
-                    .await;
-                    match res {
-                        Ok(Some(msg)) => {
-                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
-                        }
-                    }
-                });
-            }
             BackendCmd::UpsertProxy(node) => {
                 match store.upsert_proxy(&node) {
                     Ok(()) => {
@@ -2598,6 +2535,48 @@ async fn run_backend_loop(
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
+            BackendCmd::UnbindDeadAccountsOnProxy(proxy_id) => {
+                let proxy_name = store
+                    .get_proxy(&proxy_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| proxy_id.clone());
+                let settings = store.load_settings().unwrap_or_default();
+                let (active_email, _) = detect_active_system_state(&settings);
+                let mut unbound = 0usize;
+                if let Ok(accounts) = store.list_accounts() {
+                    for acc in accounts {
+                        if acc.bound_proxy_id.as_deref() != Some(proxy_id.as_str()) {
+                            continue;
+                        }
+                        let is_dead = acc.disabled
+                            || acc.quota.as_ref().is_some_and(|q| q.is_banned());
+                        let is_current_active = active_email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&acc.email));
+                        if is_dead && !is_current_active {
+                            if store.bind_account_proxy(&acc.id, None).is_ok() {
+                                unbound += 1;
+                            }
+                        }
+                    }
+                }
+                if unbound > 0 {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk(format!(
+                            "已从 {proxy_name} 解绑 {unbound} 个已封禁/停用账号"
+                        )))
+                        .await;
+                } else {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk(format!(
+                            "{proxy_name} 当前无需要解绑的封禁/停用账号"
+                        )))
+                        .await;
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
             BackendCmd::DeleteAccount(aid) => {
                 match store.delete_account(&aid) {
                     Ok(()) => {
@@ -2621,6 +2600,17 @@ async fn run_backend_loop(
                     }
                     let _ = store.upsert_account(&acc);
                     let _ = sync_ide_route_to_active_account(&store, &bridge).await;
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::ToggleAccountStarred {
+                account_id,
+                starred,
+            } => {
+                if let Err(e) = store.set_account_starred(&account_id, starred) {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastErr(format!("更新收藏状态失败: {e}")))
+                        .await;
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
@@ -3721,6 +3711,243 @@ async fn run_backend_loop(
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
             }
+            BackendCmd::ExportAccountsToFile {
+                account_ids,
+                format,
+            } => {
+                let st = store.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let all = match st.list_accounts() {
+                        Ok(list) => list,
+                        Err(e) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!("读取账号库失败: {e}")))
+                                .await;
+                            return;
+                        }
+                    };
+                    let selected: Vec<AccountRecord> = account_ids
+                        .iter()
+                        .filter_map(|id| all.iter().find(|a| &a.id == id).cloned())
+                        .collect();
+                    let refs: Vec<&AccountRecord> = selected.iter().collect();
+                    let content = match crate::core::importer::format_accounts_credentials(&refs, format) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                            return;
+                        }
+                    };
+                    let default_name = crate::core::importer::suggest_export_filename(&refs, format);
+                    let (filter_label, pattern) = format.dialog_filter();
+                    let def_ext = format.file_ext();
+                    let picked = tokio::task::spawn_blocking(move || {
+                        crate::core::discovery::save_file_dialog(
+                            "导出账号凭据",
+                            &default_name,
+                            filter_label,
+                            pattern,
+                            def_ext,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(path) = picked else {
+                        return;
+                    };
+                    let write_res = (|| -> anyhow::Result<()> {
+                        crate::core::keyring_win::atomic_write(&path, content.as_bytes())?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                        Ok(())
+                    })();
+                    match write_res {
+                        Ok(()) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "已导出 {} 个账号凭据至 {}",
+                                    refs.len(),
+                                    path.display()
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!("保存凭据文件失败: {e}")))
+                                .await;
+                        }
+                    }
+                });
+            }
+            BackendCmd::ExportSyncBundle {
+                passphrase,
+                with_browser_profiles,
+            } => {
+                let st = store.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    if passphrase.chars().count() < 4 {
+                        let _ = tx
+                            .send(BackendEvent::ToastErr("加密口令至少需要 4 个字符".into()))
+                            .await;
+                        let _ = tx.send(BackendEvent::SyncBundleFinished).await;
+                        return;
+                    }
+                    let default_name = format!(
+                        "agy-route-sync-{}.agybundle",
+                        chrono::Local::now().format("%Y%m%d-%H%M")
+                    );
+                    let picked = tokio::task::spawn_blocking(move || {
+                        crate::core::discovery::save_file_dialog(
+                            "导出跨端加密同步包",
+                            &default_name,
+                            "agy-route 加密同步包 (*.agybundle)",
+                            "*.agybundle",
+                            "agybundle",
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(path) = picked else {
+                        let _ = tx.send(BackendEvent::SyncBundleFinished).await;
+                        return;
+                    };
+                    let opts = crate::core::bundle::BundleExportOptions {
+                        with_browser_profiles,
+                        ..Default::default()
+                    };
+                    let path_for_task = path.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        crate::core::bundle::export_bundle(&st, &path_for_task, &passphrase, &opts)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(summary)) => {
+                            let kb = (summary.file_size_bytes as f64) / 1024.0;
+                            let size_label = if kb >= 1024.0 {
+                                format!("{:.2} MB", kb / 1024.0)
+                            } else {
+                                format!("{:.1} KB", kb)
+                            };
+                            let prof_note = if summary.browser_profile_count > 0 {
+                                format!("、{} 个浏览器态", summary.browser_profile_count)
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "同步包已加密导出（{} 代理、{} 账号{}，{}）→ {}",
+                                    summary.proxy_count,
+                                    summary.account_count,
+                                    prof_note,
+                                    size_label,
+                                    summary.output_path
+                                )))
+                                .await;
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!("导出同步包失败: {e}")))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!("导出任务异常: {e}")))
+                                .await;
+                        }
+                    }
+                    let _ = tx.send(BackendEvent::SyncBundleFinished).await;
+                });
+            }
+            BackendCmd::ImportSyncBundle {
+                passphrase,
+                replace,
+                sync_local_hop,
+            } => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let ar = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    if passphrase.chars().count() < 4 {
+                        let _ = tx
+                            .send(BackendEvent::ToastErr("解密口令至少需要 4 个字符".into()))
+                            .await;
+                        let _ = tx.send(BackendEvent::SyncBundleFinished).await;
+                        return;
+                    }
+                    let picked = tokio::task::spawn_blocking(|| {
+                        crate::core::discovery::pick_executable_dialog(
+                            "选择跨端加密同步包",
+                            "agy-route 加密同步包 (*.agybundle)",
+                            "*.agybundle",
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(path) = picked else {
+                        let _ = tx.send(BackendEvent::SyncBundleFinished).await;
+                        return;
+                    };
+                    let opts = crate::core::bundle::BundleImportOptions {
+                        mode: Some(if replace {
+                            crate::core::bundle::BundleImportMode::Replace
+                        } else {
+                            crate::core::bundle::BundleImportMode::Merge
+                        }),
+                        sync_local_hop,
+                        sync_settings: true,
+                    };
+                    let st_task = st.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        crate::core::bundle::import_bundle(&st_task, &path, &passphrase, &opts)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(summary)) => {
+                            emit_state(&st, &br, &ar, &tx).await;
+                            let prof_note = if summary.browser_profiles_restored > 0 {
+                                format!("、恢复 {} 个浏览器态", summary.browser_profiles_restored)
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "同步包导入完成（来源 {}，模式 {}）：新增/更新代理 {}/{}、账号 {}/{}{}",
+                                    summary.source_os,
+                                    summary.mode,
+                                    summary.proxies_added,
+                                    summary.proxies_updated,
+                                    summary.accounts_added,
+                                    summary.accounts_updated,
+                                    prof_note
+                                )))
+                                .await;
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!("导入同步包失败: {e}")))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastErr(format!("导入任务异常: {e}")))
+                                .await;
+                        }
+                    }
+                    let _ = tx.send(BackendEvent::SyncBundleFinished).await;
+                });
+            }
             BackendCmd::CaptureSystemKeyring => {
                 match capture_current_keyring_account()
                     .and_then(|item| commit_imported_accounts(&store, vec![item]))
@@ -3809,9 +4036,33 @@ async fn run_backend_loop(
             BackendCmd::StopGeminiBridgeTunnel => {
                 auto_rt.gemini_bridge.stop().await;
                 let _ = evt_tx
-                    .send(BackendEvent::ToastOk("已停止受管 Gemini Bridge 隧道服务".into()))
+                    .send(BackendEvent::ToastOk("已停止受管 Gemini Bridge 服务".into()))
                     .await;
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::ProbeGeminiBridgeEndpoint => {
+                let st = store.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    let snap = art.gemini_bridge.snapshot(st.data_dir()).await;
+                    let proxy_opt = resolve_preferred_tunnel_http_proxy(&st, &settings).await;
+                    let report = probe_bridge_endpoint(
+                        &settings,
+                        snap.public_origin.as_deref(),
+                        proxy_opt.as_deref(),
+                    )
+                    .await;
+                    let ok = report.local_port_ok && report.public_ok;
+                    let summary = report.summary.clone();
+                    let _ = tx.send(BackendEvent::GeminiBridgeProbeDone(report)).await;
+                    if ok {
+                        let _ = tx.send(BackendEvent::ToastOk(format!("Web 桥接检测通过：{summary}"))).await;
+                    } else {
+                        let _ = tx.send(BackendEvent::ToastErr(format!("Web 桥接检测异常：{summary}"))).await;
+                    }
+                });
             }
             BackendCmd::InstallOrRepairGeminiBridge => {
                 let st = store.clone();
@@ -3819,14 +4070,17 @@ async fn run_backend_loop(
                 let art = auto_rt.clone();
                 let tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx
-                        .send(BackendEvent::ToastOk(
-                            "正在后台检查并安装/修复 Gemini Bridge 与 cloudflared 组件…".into(),
-                        ))
-                        .await;
                     let settings = st.load_settings().unwrap_or_default();
+                    let need_cf = settings.gemini_bridge_tunnel_mode.requires_cloudflared();
+                    let _ = tx
+                        .send(BackendEvent::ToastOk(if need_cf {
+                            "正在后台检查并安装/修复 Gemini Bridge 与 cloudflared 组件…".into()
+                        } else {
+                            "正在后台检查并安装/修复 Gemini Bridge 组件（自定义反代模式跳过 cloudflared）…".into()
+                        }))
+                        .await;
                     let proxy_opt = resolve_preferred_tunnel_http_proxy(&st, &settings).await;
-                    match install_or_repair_components(st.data_dir(), proxy_opt.as_deref()).await {
+                    match install_or_repair_components(st.data_dir(), proxy_opt.as_deref(), need_cf).await {
                         Ok(msg) => {
                             let _ = tx.send(BackendEvent::ToastOk(msg)).await;
                         }
@@ -6075,11 +6329,16 @@ pub async fn refresh_single_quota_inner(
         store.upsert_account(&acc)?;
     }
 
-    let (mut snap, pid) = fetch_single_account_quota_via_target(
+    let was_banned = acc.quota.as_ref().is_some_and(|q| q.is_banned());
+    // 正常账号刷额度保持零推理探针（遵循防风控策略）；
+    // 仅当账号当前已标 TOS 封禁、用户主动点单号「刷额度」时，自动附带一次数据面复检，
+    // 防止申诉解封后一直卡死在历史 banned 状态洗不白。
+    let (mut snap, pid) = fetch_single_account_quota_with_options(
         &acc.token.access_token,
         acc.token.project_id.as_deref(),
         &target,
         &settings.hub_user_agent(),
+        was_banned,
     )
     .await?;
 
@@ -6118,6 +6377,13 @@ pub async fn refresh_single_quota_inner(
     store.save_quota_snapshot(&acc.id, &snap)?;
 
     let tier = snap.subscription_tier.as_deref().unwrap_or("UNKNOWN");
+    if was_banned && !snap.has_ide_issue() && snap.ban_probe_status.as_deref() == Some("ok") {
+        return Ok(format!(
+            "{} 解封复检通过，已恢复可用 [{tier}]（{} 模型）",
+            acc.email,
+            snap.models.len()
+        ));
+    }
     if snap.has_ide_issue() {
         let badge = snap.short_issue_badge().unwrap_or("受限");
         let summary = snap.issue_summary().unwrap_or_else(|| badge.to_string());
@@ -6490,6 +6756,8 @@ pub async fn probe_single_ban_inner(
             if was_banned {
                 snap.is_forbidden = false;
                 snap.ide_ineligible = false;
+                snap.validation_required = false;
+                snap.validation_url = None;
                 snap.ineligible_reason_code = None;
                 snap.ineligible_reason_message = None;
                 snap.forbidden_reason = None;
@@ -6498,6 +6766,13 @@ pub async fn probe_single_ban_inner(
         }
         BanProbeResult::ValidationRequired(url) => {
             snap.ban_probe_status = Some("validation".into());
+            if was_banned {
+                snap.is_forbidden = false;
+                snap.forbidden_reason = None;
+                snap.ineligible_reason_code = Some("VALIDATION_REQUIRED".into());
+                snap.ineligible_reason_message = None;
+                snap.validation_url = None;
+            }
             snap.validation_required = true;
             snap.ide_ineligible = true;
             if snap.ineligible_reason_code.is_none() {
@@ -6816,6 +7091,7 @@ pub async fn import_refresh_token_via_proxy_inner(
             last_used_at: None,
             notes: String::new(),
             cli_alias: String::new(),
+            starred: false,
         };
         store.upsert_account(&rec)?;
         id
@@ -6956,6 +7232,7 @@ async fn run_oauth_task(
             last_used_at: None,
             notes: String::new(),
             cli_alias: String::new(),
+            starred: false,
         };
         store.upsert_account(&rec)?;
         Ok(rec.email)
@@ -7201,6 +7478,7 @@ mod tests {
             last_used_at: None,
             notes: String::new(),
             cli_alias: String::new(),
+            starred: false,
         }
     }
 

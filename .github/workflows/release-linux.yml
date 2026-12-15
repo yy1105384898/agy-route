@@ -1,0 +1,102 @@
+name: Release Linux (Headless CLI + Web UI)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag label (defaults to commit short SHA)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-headless:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            cross_pkg: ''
+            linker: ''
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            cross_pkg: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross compiler (arm64)
+        if: matrix.cross_pkg != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ${{ matrix.cross_pkg }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-headless-${{ matrix.arch }}
+
+      - name: Run Linux headless tests (native x86_64)
+        if: matrix.arch == 'x86_64'
+        run: cargo test --locked --no-default-features --lib --bins --test acp_e2e --test bridge_e2e
+
+      - name: Build headless release binary (${{ matrix.arch }})
+        env:
+          CC_aarch64_unknown_linux_gnu: ${{ matrix.linker }}
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+        run: cargo build --release --locked --no-default-features --target ${{ matrix.target }} --bin agy-route-cli
+
+      - name: Package tar.gz & SHA256SUMS
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="dev-${GITHUB_SHA:0:7}"
+          fi
+          mkdir -p dist
+          STAGE="dist/agy-route-cli-${TAG}-linux-${{ matrix.arch }}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/agy-route-cli" "$STAGE/"
+          chmod 755 "$STAGE/agy-route-cli"
+          cp README.md README_EN.md LICENSE THIRD_PARTY_NOTICES.md "$STAGE/"
+          TARBALL="dist/agy-route-cli-${TAG}-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "$TARBALL" -C dist "$(basename "$STAGE")"
+          (cd dist && sha256sum "$(basename "$TARBALL")" > "SHA256SUMS-linux-${{ matrix.arch }}.txt")
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "TARBALL=${TARBALL}" >> "$GITHUB_ENV"
+          echo "SUMFILE=dist/SHA256SUMS-linux-${{ matrix.arch }}.txt" >> "$GITHUB_ENV"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-route-cli-${{ env.TAG }}-linux-${{ matrix.arch }}
+          path: |
+            ${{ env.TARBALL }}
+            ${{ env.SUMFILE }}
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ env.TARBALL }}
+            ${{ env.SUMFILE }}

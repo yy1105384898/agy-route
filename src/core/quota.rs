@@ -648,7 +648,8 @@ pub async fn fetch_single_account_quota_light(
     .await
 }
 
-async fn fetch_single_account_quota_with_options(
+/// 完整配额拉取（可选附带单号数据面验封复检；仅在显式复检或对已标封禁账号手动点「刷额度」时开启）。
+pub async fn fetch_single_account_quota_with_options(
     access_token: &str,
     cached_project_id: Option<&str>,
     target: &ProxyTarget,
@@ -1748,6 +1749,7 @@ mod tests {
             last_used_at: None,
             notes: String::new(),
             cli_alias: String::new(),
+            starred: false,
         }
     }
 

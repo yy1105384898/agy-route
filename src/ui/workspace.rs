@@ -18,17 +18,17 @@ use crate::bridge::split::{
 use crate::core::autoswitch::{AutoSwitchCandidate, AutoSwitchStatus};
 use crate::core::browser::{CamoufoxInstallProgress, normalize_profile_dir_key};
 use crate::core::discovery::DetectedInstall;
-use crate::core::exporter::{
-    ExportFormat, ExportScope, filter_accounts_for_export, serialize_accounts_export,
-};
 use crate::core::acp_config::AcpConfigStatus;
-use crate::core::gemini_bridge::GeminiBridgeSnapshot;
+use crate::core::gemini_bridge::{
+    GeminiBridgeProbeReport, GeminiBridgeSnapshot, normalize_public_origin, validate_ssh_target,
+};
 use crate::core::mcp_config::McpConfigStatus;
 use crate::core::models::{
     AccountRecord, AcpLiveSessionSnapshot, AcpSelfTestReport, AppSettings, AppUpdateInfo,
     AppUpdateProgress, BRIDGE_PORT_MAX, BRIDGE_PORT_MIN, BridgeMode, BrowserRegistrySummary,
-    CamoufoxStatus, CliShimStatus, HopStatus, MihomoStatusSnapshot, ProxyNode, SwitchEvent,
-    SwitchTarget,
+    CamoufoxStatus, CliShimStatus, DEFAULT_GEMINI_BRIDGE_SSH_PORT,
+    DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT, GeminiBridgeTunnelMode, HopStatus,
+    MihomoStatusSnapshot, ProxyNode, SwitchEvent, SwitchTarget,
 };
 use crate::core::privacy;
 use crate::core::process::{IdeRuntimeStatus, open_url_in_browser};
@@ -69,6 +69,7 @@ pub enum SettingsSection {
     General,
     Proxy,
     Browser,
+    Sync,
     Security,
 }
 
@@ -93,6 +94,9 @@ pub enum AccountStatusFilter {
     Healthy,
     Unbound,
     Issue,
+    Validation,
+    Location,
+    Banned,
     Disabled,
 }
 
@@ -102,7 +106,10 @@ impl AccountStatusFilter {
             Self::All => "全部状态",
             Self::Healthy => "可用健康",
             Self::Unbound => "待绑桥接",
-            Self::Issue => "异常 / 受限",
+            Self::Issue => "全部异常 / 受限",
+            Self::Validation => "需验证",
+            Self::Location => "地区受限（待改区）",
+            Self::Banned => "TOS 封禁",
             Self::Disabled => "已停用",
         }
     }
@@ -112,7 +119,10 @@ impl AccountStatusFilter {
             Self::All => "全部",
             Self::Healthy => "可用健康",
             Self::Unbound => "待绑桥接",
-            Self::Issue => "异常 / 受限",
+            Self::Issue => "全部异常",
+            Self::Validation => "需验证",
+            Self::Location => "地区受限",
+            Self::Banned => "TOS 封禁",
             Self::Disabled => "已停用",
         }
     }
@@ -231,6 +241,23 @@ pub enum ProxyFilter {
     Risky,
 }
 
+/// 代理节点的真实负载拆分：区分「真正在用（健康可用）」与「历史总绑定（含已封禁/停用/异常）」。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProxyBindStats {
+    /// 真正有效使用中的账号数（未停用，且无封禁 / 需验证 / 地区受限等异常）
+    pub active: usize,
+    /// 绑定到该节点的全部账号数
+    pub total: usize,
+    /// 其中已停用或 TOS 永久封禁、可一键解绑清理的失效账号数
+    pub cleanable_dead: usize,
+}
+
+impl ProxyBindStats {
+    pub fn inactive(self) -> usize {
+        self.total.saturating_sub(self.active)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     Ok,
@@ -274,12 +301,6 @@ pub struct ImportModalState {
     pub error: Option<String>,
 }
 
-pub struct ExportModalState {
-    pub format: ExportFormat,
-    pub scope: ExportScope,
-    pub only_filtered: bool,
-}
-
 /// 添加或编辑内嵌订阅（Mihomo / sing-box 共用）弹窗状态。
 pub struct MihomoSubModalState {
     pub editing_sub_id: Option<String>,
@@ -318,6 +339,13 @@ pub struct AccountEgressPickerModalState {
     pub _search_sub: Subscription,
 }
 
+/// 轻量账号凭据导出弹窗状态（单号导出 & 批量筛选导出共用）。
+pub struct ExportModalState {
+    pub account_ids: Vec<String>,
+    pub title: String,
+    pub format: crate::core::importer::ExportCredentialFormat,
+}
+
 pub struct AccountManageModalState {
     pub account_id: String,
     pub notes_input: Entity<InputState>,
@@ -342,10 +370,17 @@ pub struct RelayOrderModalState {
 
 pub struct ProxyModalState {
     pub editing_id: Option<String>,
+    pub smart_input: Entity<InputState>,
+    pub smart_hint: Option<(bool, String)>,
+    pub auto_filled_name: Option<String>,
+    pub scheme: crate::bridge::upstream::UpstreamScheme,
+    pub host: Entity<InputState>,
+    pub port: Entity<InputState>,
+    pub username: Entity<InputState>,
+    pub password: Entity<InputState>,
     pub name: Entity<InputState>,
     pub local_port: Entity<InputState>,
     pub external_port: Entity<InputState>,
-    pub upstream_url: Entity<InputState>,
     pub local_hop: Entity<InputState>,
     pub nature: Entity<InputState>,
     pub batch_text: Entity<InputState>,
@@ -353,6 +388,7 @@ pub struct ProxyModalState {
     pub bridge_mode: BridgeMode,
     pub prefer_ipv6_local_dns: bool,
     pub error: Option<String>,
+    pub _smart_sub: Subscription,
 }
 
 pub struct SettingsFormState {
@@ -393,6 +429,7 @@ pub struct Workspace {
     pub settings_section: SettingsSection,
     pub events_tab: EventsViewTab,
     pub proxy_log_filter: ProxyLogFilter,
+    pub account_starred_only: bool,
     pub account_status_filter: AccountStatusFilter,
     pub account_model_filter: AccountModelFilter,
     pub account_tier_filter: AccountTierFilter,
@@ -418,6 +455,24 @@ pub struct Workspace {
     pub mihomo_logs_expanded: bool,
     pub mihomo_delay_testing: bool,
     pub network_topology_expanded: bool,
+    pub gb_named_origin_input: Entity<InputState>,
+    pub gb_tunnel_token_input: Entity<InputState>,
+    pub gb_custom_origin_input: Entity<InputState>,
+    pub gb_ssh_target_input: Entity<InputState>,
+    pub gb_ssh_port_input: Entity<InputState>,
+    pub gb_ssh_remote_port_input: Entity<InputState>,
+    pub gb_ssh_key_input: Entity<InputState>,
+    pub gb_form_initialized: bool,
+    pub gb_probe_report: Option<GeminiBridgeProbeReport>,
+    pub gb_probing: bool,
+    pub gb_templates_expanded: bool,
+    pub gb_template_tab: usize,
+    pub bundle_export_pass_input: Entity<InputState>,
+    pub bundle_import_pass_input: Entity<InputState>,
+    pub bundle_export_with_profiles: bool,
+    pub bundle_import_replace: bool,
+    pub bundle_import_sync_hop: bool,
+    pub bundle_busy: bool,
 
     pub accounts: Vec<AccountRecord>,
     pub proxies: Vec<ProxyNode>,
@@ -536,6 +591,46 @@ impl Workspace {
                     cx.notify();
                 }
             });
+        let gb_named_origin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("固定 HTTPS 域名，例如 https://bridge.example.com")
+        });
+        let gb_tunnel_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴 Cloudflare Zero Trust Tunnel Token（仅存本机，不回显明文）")
+        });
+        let gb_custom_origin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("自建公网 HTTPS 域名，例如 https://mcp.example.com")
+        });
+        let gb_ssh_target_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SSH 目标，如 my-vps 或 root@1.2.3.4")
+        });
+        let gb_ssh_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("22")
+                .default_value(DEFAULT_GEMINI_BRIDGE_SSH_PORT.to_string())
+        });
+        let gb_ssh_remote_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("14764")
+                .default_value(DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT.to_string())
+        });
+        let gb_ssh_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选私钥路径，如 ~/.ssh/id_ed25519（留空用系统默认）")
+        });
+        let bundle_export_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("设置加密口令（至少 4 位，跨端导入时需输入同一口令）")
+                .masked(true)
+        });
+        let bundle_import_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入同步包解密口令")
+                .masked(true)
+        });
         let sub_onboarding_hop =
             cx.subscribe(&onboarding_hop_input, |this, state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -559,6 +654,7 @@ impl Workspace {
             settings_section: SettingsSection::General,
             events_tab: EventsViewTab::Account,
             proxy_log_filter: ProxyLogFilter::All,
+            account_starred_only: false,
             account_status_filter: AccountStatusFilter::All,
             account_model_filter: AccountModelFilter::All,
             account_tier_filter: AccountTierFilter::All,
@@ -584,6 +680,24 @@ impl Workspace {
             mihomo_logs_expanded: false,
             mihomo_delay_testing: false,
             network_topology_expanded: false,
+            gb_named_origin_input,
+            gb_tunnel_token_input,
+            gb_custom_origin_input,
+            gb_ssh_target_input,
+            gb_ssh_port_input,
+            gb_ssh_remote_port_input,
+            gb_ssh_key_input,
+            gb_form_initialized: false,
+            gb_probe_report: None,
+            gb_probing: false,
+            gb_templates_expanded: false,
+            gb_template_tab: 0,
+            bundle_export_pass_input,
+            bundle_import_pass_input,
+            bundle_export_with_profiles: false,
+            bundle_import_replace: false,
+            bundle_import_sync_hop: false,
+            bundle_busy: false,
             accounts: Vec::new(),
             proxies: Vec::new(),
             bridges: Vec::new(),
@@ -895,6 +1009,10 @@ impl Workspace {
                 self.acp_self_testing = false;
                 self.acp_self_test = Some(report);
             }
+            BackendEvent::GeminiBridgeProbeDone(report) => {
+                self.gb_probing = false;
+                self.gb_probe_report = Some(report);
+            }
             BackendEvent::CamoufoxInstallProgress(prog) => {
                 if prog.active {
                     self.camoufox_install = Some(prog);
@@ -1003,6 +1121,9 @@ impl Workspace {
             BackendEvent::ToastErr(msg) => {
                 self.refreshing_accounts.clear();
                 self.set_toast(ToastKind::Err, msg);
+            }
+            BackendEvent::SyncBundleFinished => {
+                self.bundle_busy = false;
             }
             BackendEvent::ShowMainWindow => {
                 tray::show_window(window, cx);
@@ -1115,6 +1236,13 @@ impl Workspace {
             m.draft_order
                 .retain(|id| self.accounts.iter().any(|a| a.id == *id));
         }
+        if let Some(ref mut m) = self.export_modal {
+            m.account_ids
+                .retain(|id| self.accounts.iter().any(|a| a.id == *id));
+            if m.account_ids.is_empty() {
+                self.export_modal = None;
+            }
+        }
         if let Some(ref mut m) = self.oauth_modal {
             if let Some(ref pid) = m.selected_proxy_id {
                 if !self.proxies.iter().any(|p| p.id == *pid) {
@@ -1137,6 +1265,10 @@ impl Workspace {
             self.settings_form = Self::build_settings_form(&self.settings, window, cx);
             self.settings_form_initialized = true;
         }
+        if !self.gb_form_initialized || self.tab != NavTab::GeminiBridge {
+            self.sync_gb_inputs_from_settings(window, cx);
+            self.gb_form_initialized = true;
+        }
         if !self.onboarding_auto_prompted
             && !self.settings.onboarding_completed
             && self.accounts.is_empty()
@@ -1154,6 +1286,190 @@ impl Workspace {
 
     pub fn is_dark(&self) -> bool {
         self.settings.theme.eq_ignore_ascii_case("dark")
+    }
+
+    /// 将持久化 `settings` 同步回填到 Web 桥接配置表单（Token 永不明文回显）。
+    pub fn sync_gb_inputs_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let named_origin = self.settings.gemini_bridge_named_origin.clone();
+        let custom_origin = self.settings.gemini_bridge_custom_origin.clone();
+        let ssh_target = self.settings.gemini_bridge_ssh_target.clone();
+        let ssh_port = if self.settings.gemini_bridge_ssh_port == 0 {
+            DEFAULT_GEMINI_BRIDGE_SSH_PORT
+        } else {
+            self.settings.gemini_bridge_ssh_port
+        }
+        .to_string();
+        let ssh_remote_port = if (1024..=65535).contains(&self.settings.gemini_bridge_ssh_remote_port)
+        {
+            self.settings.gemini_bridge_ssh_remote_port
+        } else {
+            DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT
+        }
+        .to_string();
+        let ssh_key = self.settings.gemini_bridge_ssh_identity_file.clone();
+
+        self.gb_named_origin_input
+            .update(cx, |st, cx| st.set_value(named_origin, window, cx));
+        self.gb_custom_origin_input
+            .update(cx, |st, cx| st.set_value(custom_origin, window, cx));
+        self.gb_ssh_target_input
+            .update(cx, |st, cx| st.set_value(ssh_target, window, cx));
+        self.gb_ssh_port_input
+            .update(cx, |st, cx| st.set_value(ssh_port, window, cx));
+        self.gb_ssh_remote_port_input
+            .update(cx, |st, cx| st.set_value(ssh_remote_port, window, cx));
+        self.gb_ssh_key_input
+            .update(cx, |st, cx| st.set_value(ssh_key, window, cx));
+    }
+
+    pub fn set_gemini_bridge_mode(
+        &mut self,
+        mode: GeminiBridgeTunnelMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.gemini_bridge_tunnel_mode != mode {
+            self.settings.gemini_bridge_tunnel_mode = mode;
+            self.gb_probe_report = None;
+            self.send_cmd(BackendCmd::SaveSettings(self.settings.clone()));
+            cx.notify();
+        }
+    }
+
+    /// 校验并持久化当前 Web 桥接隧道/反代表单配置；失败时弹错误 Toast 并返回 false。
+    pub fn save_gemini_bridge_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        quiet_toast: bool,
+    ) -> bool {
+        match self.settings.gemini_bridge_tunnel_mode {
+            GeminiBridgeTunnelMode::CloudflareQuick => {}
+            GeminiBridgeTunnelMode::CloudflareNamed => {
+                let raw_origin = self.gb_named_origin_input.read(cx).value().trim().to_string();
+                let origin = match normalize_public_origin(&raw_origin) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.set_toast(ToastKind::Err, e.to_string());
+                        cx.notify();
+                        return false;
+                    }
+                };
+                let typed_tok = self.gb_tunnel_token_input.read(cx).value().trim().to_string();
+                if typed_tok.is_empty() && self.settings.gemini_bridge_tunnel_token.trim().is_empty()
+                {
+                    self.set_toast(ToastKind::Err, "请填写 Cloudflare Tunnel Token");
+                    cx.notify();
+                    return false;
+                }
+                self.settings.gemini_bridge_named_origin = origin.clone();
+                if !typed_tok.is_empty() {
+                    self.settings.gemini_bridge_tunnel_token = typed_tok;
+                    // 保存后立即清空输入框，不在界面保留明文 Token
+                    self.gb_tunnel_token_input
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
+                self.gb_named_origin_input
+                    .update(cx, |st, cx| st.set_value(origin, window, cx));
+            }
+            GeminiBridgeTunnelMode::CustomReverseProxy => {
+                let raw_origin = self
+                    .gb_custom_origin_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let origin = match normalize_public_origin(&raw_origin) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.set_toast(ToastKind::Err, e.to_string());
+                        cx.notify();
+                        return false;
+                    }
+                };
+                self.settings.gemini_bridge_custom_origin = origin.clone();
+                self.gb_custom_origin_input
+                    .update(cx, |st, cx| st.set_value(origin, window, cx));
+
+                let raw_target = self.gb_ssh_target_input.read(cx).value().trim().to_string();
+                let raw_ssh_port = self.gb_ssh_port_input.read(cx).value().trim().to_string();
+                let raw_remote_port = self
+                    .gb_ssh_remote_port_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let raw_key = self.gb_ssh_key_input.read(cx).value().trim().to_string();
+
+                let parsed_ssh_port = if raw_ssh_port.is_empty() {
+                    DEFAULT_GEMINI_BRIDGE_SSH_PORT
+                } else {
+                    match raw_ssh_port.parse::<u16>().ok().filter(|&p| p >= 1) {
+                        Some(p) => p,
+                        None => {
+                            self.set_toast(ToastKind::Err, "SSH 端口需为 1~65535 之间的整数");
+                            cx.notify();
+                            return false;
+                        }
+                    }
+                };
+                let parsed_remote_port = if raw_remote_port.is_empty() {
+                    DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT
+                } else {
+                    match raw_remote_port
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| (1024..=65535).contains(p))
+                    {
+                        Some(p) => p,
+                        None => {
+                            self.set_toast(
+                                ToastKind::Err,
+                                "VPS 远端回环端口需为 1024~65535 之间的整数",
+                            );
+                            cx.notify();
+                            return false;
+                        }
+                    }
+                };
+
+                if self.settings.gemini_bridge_ssh_tunnel_enabled {
+                    if let Err(e) = validate_ssh_target(&raw_target) {
+                        self.set_toast(ToastKind::Err, e.to_string());
+                        cx.notify();
+                        return false;
+                    }
+                }
+                self.settings.gemini_bridge_ssh_target = raw_target;
+                self.settings.gemini_bridge_ssh_port = parsed_ssh_port;
+                self.settings.gemini_bridge_ssh_remote_port = parsed_remote_port;
+                self.settings.gemini_bridge_ssh_identity_file = raw_key;
+            }
+        }
+        self.send_cmd(BackendCmd::SaveSettings(self.settings.clone()));
+        if !quiet_toast {
+            self.set_toast(ToastKind::Ok, "已保存 Web 桥接接入配置");
+        }
+        cx.notify();
+        true
+    }
+
+    /// 先自动校验并保存表单配置，再启动/重启受管 Web 桥接服务。
+    pub fn start_gemini_bridge_with_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_gemini_bridge_config(window, cx, true) {
+            return;
+        }
+        self.gb_probe_report = None;
+        self.send_cmd(BackendCmd::StartGeminiBridgeTunnel);
+        cx.notify();
+    }
+
+    pub fn trigger_gemini_bridge_probe(&mut self, cx: &mut Context<Self>) {
+        if self.gb_probing {
+            return;
+        }
+        self.gb_probing = true;
+        self.send_cmd(BackendCmd::ProbeGeminiBridgeEndpoint);
+        cx.notify();
     }
 
     /// 是否已开启账号一键遮蔽（隐私模式）。
@@ -1313,20 +1629,55 @@ impl Workspace {
     }
 
     pub fn occupants_for_proxy(&self, proxy_id: &str) -> Vec<&AccountRecord> {
-        self.accounts
+        let mut list: Vec<&AccountRecord> = self
+            .accounts
             .iter()
             .filter(|a| a.bound_proxy_id.as_deref() == Some(proxy_id))
-            .collect()
+            .collect();
+        // 排序：真正在用排前 -> 需验证/地区受限次之 -> TOS 封禁 -> 已停用
+        list.sort_by(|a, b| {
+            let rank = |acc: &AccountRecord| -> (u8, String) {
+                let bucket = if acc.disabled {
+                    3
+                } else if acc.quota.as_ref().is_some_and(|q| q.is_banned()) {
+                    2
+                } else if acc.quota.as_ref().is_some_and(|q| q.has_ide_issue()) {
+                    1
+                } else {
+                    0
+                };
+                (bucket, acc.email.to_ascii_lowercase())
+            };
+            rank(a).cmp(&rank(b))
+        });
+        list
+    }
+
+    pub fn proxy_bind_stats(&self, proxy_id: &str) -> ProxyBindStats {
+        let mut stats = ProxyBindStats::default();
+        for acc in self
+            .accounts
+            .iter()
+            .filter(|a| a.bound_proxy_id.as_deref() == Some(proxy_id))
+        {
+            stats.total += 1;
+            let is_banned = acc.quota.as_ref().is_some_and(|q| q.is_banned());
+            let has_issue = acc.quota.as_ref().is_some_and(|q| q.has_ide_issue());
+            if !acc.disabled && !has_issue {
+                stats.active += 1;
+            }
+            if acc.disabled || is_banned {
+                stats.cleanable_dead += 1;
+            }
+        }
+        stats
     }
 
     pub fn proxy_bind_count(&self, proxy_id: &str) -> usize {
-        self.accounts
-            .iter()
-            .filter(|a| a.bound_proxy_id.as_deref() == Some(proxy_id))
-            .count()
+        self.proxy_bind_stats(proxy_id).total
     }
 
-    /// 获取所有已启用且未送中的可用出口列表（支持多号共用，按当前绑定数从少到多排序）。
+    /// 获取所有已启用且未送中的可用出口列表（支持多号共用，优先按真正在用数、其次总绑定数从少到多排序）。
     pub fn available_free_proxies(&self, include_proxy_id: Option<&str>) -> Vec<&ProxyNode> {
         let mut list: Vec<&ProxyNode> = self
             .proxies
@@ -1338,7 +1689,10 @@ impl Workspace {
                 p.enabled && p.hk_redirected != Some(true)
             })
             .collect();
-        list.sort_by_key(|p| (self.proxy_bind_count(&p.id), p.effective_port()));
+        list.sort_by_key(|p| {
+            let st = self.proxy_bind_stats(&p.id);
+            (st.active, st.total, p.effective_port())
+        });
         list
     }
 
@@ -1359,63 +1713,6 @@ impl Workspace {
     pub fn toggle_proxy_egress(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.proxy_egress_enabled = enabled;
         self.send_cmd(BackendCmd::SetProxyEgressEnabled(enabled));
-        cx.notify();
-    }
-
-    pub fn open_export_modal(&mut self, cx: &mut Context<Self>) {
-        self.export_modal = Some(ExportModalState {
-            format: ExportFormat::Json,
-            scope: ExportScope::All,
-            only_filtered: self.has_active_account_filters(),
-        });
-        cx.notify();
-    }
-
-    pub fn close_export_modal(&mut self, cx: &mut Context<Self>) {
-        self.export_modal = None;
-        cx.notify();
-    }
-
-    pub fn export_target_accounts(
-        &self,
-        scope: ExportScope,
-        only_filtered: bool,
-    ) -> Vec<AccountRecord> {
-        let base: Vec<AccountRecord> = if only_filtered {
-            self.filtered_accounts().into_iter().cloned().collect()
-        } else {
-            self.accounts.clone()
-        };
-        filter_accounts_for_export(&base, scope)
-    }
-
-    pub fn copy_accounts_export_to_clipboard(
-        &mut self,
-        accounts: &[AccountRecord],
-        format: ExportFormat,
-        cx: &mut Context<Self>,
-    ) {
-        if accounts.is_empty() {
-            self.set_toast(ToastKind::Err, "当前条件下没有可导出的有效账号凭证");
-            cx.notify();
-            return;
-        }
-        match serialize_accounts_export(accounts, format) {
-            Ok(content) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(content));
-                self.set_toast(
-                    ToastKind::Ok,
-                    format!(
-                        "已复制 {} 个账号的 {} 明文凭证到剪贴板，请妥善保管",
-                        accounts.len(),
-                        format.as_str().to_uppercase()
-                    ),
-                );
-            }
-            Err(e) => {
-                self.set_toast(ToastKind::Err, format!("导出序列化失败: {e}"));
-            }
-        }
         cx.notify();
     }
 
@@ -1442,31 +1739,50 @@ impl Workspace {
     }
 
     pub fn has_active_account_filters(&self) -> bool {
-        self.account_status_filter != AccountStatusFilter::All
+        self.account_starred_only
+            || self.account_status_filter != AccountStatusFilter::All
             || self.account_model_filter != AccountModelFilter::All
             || self.account_tier_filter != AccountTierFilter::All
             || !self.search_query.is_empty()
     }
 
     pub fn is_flagship_preset_active(&self) -> bool {
-        self.account_status_filter == AccountStatusFilter::Healthy
+        !self.account_starred_only
+            && self.account_status_filter == AccountStatusFilter::Healthy
             && self.account_model_filter == AccountModelFilter::Advanced
             && self.account_tier_filter == AccountTierFilter::All
+    }
+
+    pub fn starred_account_count(&self) -> usize {
+        self.accounts.iter().filter(|a| a.starred).count()
     }
 
     pub fn account_matches_filters(
         &self,
         a: &AccountRecord,
+        starred_only: bool,
         status: AccountStatusFilter,
         model: AccountModelFilter,
         tier: AccountTierFilter,
     ) -> bool {
+        if starred_only && !a.starred {
+            return false;
+        }
         let status_ok = match status {
             AccountStatusFilter::All => true,
             AccountStatusFilter::Healthy => self.is_account_healthy(a),
             AccountStatusFilter::Unbound => a.bound_proxy_id.is_none(),
             AccountStatusFilter::Issue => {
                 !a.disabled && a.quota.as_ref().is_some_and(|q| q.has_ide_issue())
+            }
+            AccountStatusFilter::Validation => {
+                !a.disabled && a.quota.as_ref().is_some_and(|q| q.is_validation_required())
+            }
+            AccountStatusFilter::Location => {
+                !a.disabled && a.quota.as_ref().is_some_and(|q| q.is_location_restricted())
+            }
+            AccountStatusFilter::Banned => {
+                !a.disabled && a.quota.as_ref().is_some_and(|q| q.is_banned())
             }
             AccountStatusFilter::Disabled => a.disabled,
         };
@@ -1512,13 +1828,14 @@ impl Workspace {
 
     pub fn count_accounts_for(
         &self,
+        starred_only: bool,
         status: AccountStatusFilter,
         model: AccountModelFilter,
         tier: AccountTierFilter,
     ) -> usize {
         self.accounts
             .iter()
-            .filter(|a| self.account_matches_filters(a, status, model, tier))
+            .filter(|a| self.account_matches_filters(a, starred_only, status, model, tier))
             .count()
     }
 
@@ -1529,6 +1846,7 @@ impl Workspace {
             .filter(|a| {
                 self.account_matches_filters(
                     a,
+                    self.account_starred_only,
                     self.account_status_filter,
                     self.account_model_filter,
                     self.account_tier_filter,
@@ -1536,10 +1854,10 @@ impl Workspace {
             })
             .collect();
 
-        // 智能排序：生效中置顶 -> 可用健康(满血G4+Claude > 单高级模型 > 无高级模型; ULTRA > PRO > FREE) -> 待验证/受限 -> TOS封禁 -> 已禁用
+        // 智能排序：生效中置顶 -> 同状态分组内收藏优先 -> 满血模型/高等级优先 -> 邮箱字母序
         let active_email = self.active_keyring_email.as_deref();
         list.sort_by(|a, b| {
-            let rank = |acc: &AccountRecord| -> (u8, u8, u8, String) {
+            let rank = |acc: &AccountRecord| -> (u8, u8, u8, u8, String) {
                 let is_active = active_email
                     .map(|e| e.eq_ignore_ascii_case(&acc.email))
                     .unwrap_or(false);
@@ -1556,6 +1874,7 @@ impl Workspace {
                 } else {
                     2 // 无异常但未绑/出口离线
                 };
+                let starred_rank = if acc.starred { 0 } else { 1 };
                 let caps = crate::ui::widgets::account_model_caps(acc);
                 let model_rank = if caps.is_full_flagship() {
                     0
@@ -1572,6 +1891,7 @@ impl Workspace {
                 };
                 (
                     health_bucket,
+                    starred_rank,
                     model_rank,
                     tier_rank,
                     acc.email.to_ascii_lowercase(),
@@ -2682,6 +3002,117 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn open_export_single_modal(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let Some(acc) = self.accounts.iter().find(|a| a.id == account_id) else {
+            return;
+        };
+        if acc.token.refresh_token.trim().is_empty() {
+            self.set_toast(ToastKind::Err, "该账号缺少 refresh_token，无法导出凭据");
+            cx.notify();
+            return;
+        }
+        self.export_modal = Some(ExportModalState {
+            account_ids: vec![acc.id.clone()],
+            title: acc.email.clone(),
+            format: crate::core::importer::ExportCredentialFormat::Json,
+        });
+        cx.notify();
+    }
+
+    pub fn open_export_filtered_modal(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .filtered_accounts()
+            .into_iter()
+            .filter(|a| !a.token.refresh_token.trim().is_empty())
+            .map(|a| a.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.set_toast(ToastKind::Err, "当前列表没有可导出的有效账号凭据");
+            cx.notify();
+            return;
+        }
+        let title = if ids.len() == 1 {
+            self.accounts
+                .iter()
+                .find(|a| a.id == ids[0])
+                .map(|a| a.email.clone())
+                .unwrap_or_else(|| "1 个账号".into())
+        } else if self.has_active_account_filters() {
+            format!("当前筛选 {} 个账号", ids.len())
+        } else {
+            format!("全部 {} 个账号", ids.len())
+        };
+        self.export_modal = Some(ExportModalState {
+            account_ids: ids,
+            title,
+            format: crate::core::importer::ExportCredentialFormat::Json,
+        });
+        cx.notify();
+    }
+
+    pub fn close_export_modal(&mut self, cx: &mut Context<Self>) {
+        self.export_modal = None;
+        cx.notify();
+    }
+
+    pub fn set_export_format(
+        &mut self,
+        format: crate::core::importer::ExportCredentialFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut em) = self.export_modal {
+            em.format = format;
+            cx.notify();
+        }
+    }
+
+    pub fn export_modal_accounts(&self) -> Vec<&AccountRecord> {
+        let Some(ref em) = self.export_modal else {
+            return Vec::new();
+        };
+        em.account_ids
+            .iter()
+            .filter_map(|id| self.accounts.iter().find(|a| &a.id == id))
+            .collect()
+    }
+
+    pub fn copy_export_credentials(&mut self, cx: &mut Context<Self>) {
+        let Some(format) = self.export_modal.as_ref().map(|m| m.format) else {
+            return;
+        };
+        let refs = self.export_modal_accounts();
+        let count = refs.len();
+        match crate::core::importer::format_accounts_credentials(&refs, format) {
+            Ok(content) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(content));
+                self.set_toast(
+                    ToastKind::Ok,
+                    format!("已复制 {} 个账号凭据（{}）", count, format.label()),
+                );
+            }
+            Err(e) => {
+                self.set_toast(ToastKind::Err, e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn save_export_credentials_to_file(&mut self, cx: &mut Context<Self>) {
+        let Some(ref em) = self.export_modal else {
+            return;
+        };
+        if em.account_ids.is_empty() {
+            self.set_toast(ToastKind::Err, "没有可导出的账号");
+            cx.notify();
+            return;
+        }
+        self.send_cmd(BackendCmd::ExportAccountsToFile {
+            account_ids: em.account_ids.clone(),
+            format: em.format,
+        });
+        cx.notify();
+    }
+
     pub fn set_import_quick_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ref mut im) = self.import_modal {
             im.path_input = cx.new(|cx| InputState::new(window, cx).default_value(path.to_string()));
@@ -2710,6 +3141,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use crate::bridge::upstream::{UpstreamScheme, parse_upstream_url};
+
         let next_port = if let Some(n) = editing {
             n.local_port
         } else {
@@ -2721,9 +3154,65 @@ impl Workspace {
         let default_hop = editing
             .and_then(|n| n.local_hop.clone())
             .unwrap_or_else(|| self.settings.default_local_hop.clone());
+        let parsed_existing = editing.and_then(|n| parse_upstream_url(&n.upstream_url).ok());
+
+        let smart_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴 socks://base64@...#名称、socks5://... 或 host:port:user:pass 自动拆填")
+        });
+        let _smart_sub = cx.subscribe_in(
+            &smart_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = state.read(cx).value().to_string();
+                    this.apply_smart_proxy_text(&raw, false, window, cx);
+                }
+            },
+        );
+        let host = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("IPv4 / IPv6 / 域名")
+                .default_value(
+                    parsed_existing
+                        .as_ref()
+                        .map(|p| p.host.clone())
+                        .unwrap_or_default(),
+                )
+        });
+        let port = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("12324")
+                .default_value(
+                    parsed_existing
+                        .as_ref()
+                        .map(|p| p.port.to_string())
+                        .unwrap_or_default(),
+                )
+        });
+        let username = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选用户名")
+                .default_value(
+                    parsed_existing
+                        .as_ref()
+                        .and_then(|p| p.username.clone())
+                        .unwrap_or_default(),
+                )
+        });
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选密码")
+                .default_value(
+                    parsed_existing
+                        .as_ref()
+                        .and_then(|p| p.password.clone())
+                        .unwrap_or_default(),
+                )
+        });
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("如 us-home-1 / jp-isp-2")
+                .placeholder("如 us-home-v4（留空自动取主机）")
                 .default_value(editing.map(|n| n.name.clone()).unwrap_or_default())
         });
         let local_port = cx.new(|cx| {
@@ -2733,18 +3222,13 @@ impl Workspace {
         });
         let external_port = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("可选：关联本机 108XX 端口（如 10812）")
+                .placeholder("可选：关联本机 108XX 端口")
                 .default_value(
                     editing
                         .and_then(|n| n.external_port)
                         .map(|p| p.to_string())
                         .unwrap_or_default(),
                 )
-        });
-        let upstream_url = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("socks5://user:pass@host:port 或 host:port:user:pass")
-                .default_value(editing.map(|n| n.upstream_url.clone()).unwrap_or_default())
         });
         let local_hop = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2758,14 +3242,24 @@ impl Workspace {
         });
         let batch_text = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(r"粘贴 registry.json / relays.json 路径或 socks5:// 代理文本")
+                .placeholder(r"粘贴 socks://base64@...#名称、socks5://...、host:port:user:pass 或 JSON 路径")
         });
         self.proxy_modal = Some(ProxyModalState {
             editing_id: editing.map(|n| n.id.clone()),
+            smart_input,
+            smart_hint: None,
+            auto_filled_name: None,
+            scheme: parsed_existing
+                .as_ref()
+                .map(|p| p.scheme)
+                .unwrap_or(UpstreamScheme::Socks5),
+            host,
+            port,
+            username,
+            password,
             name,
             local_port,
             external_port,
-            upstream_url,
             local_hop,
             nature,
             batch_text,
@@ -2773,8 +3267,115 @@ impl Workspace {
             bridge_mode: editing.map(|n| n.bridge_mode).unwrap_or(BridgeMode::Managed),
             prefer_ipv6_local_dns: editing.is_some_and(|n| n.prefer_ipv6_local_dns),
             error: None,
+            _smart_sub,
         });
         cx.notify();
+    }
+
+    /// 识别粘贴的任意代理字符串（含 v2ray Base64 `socks://b64@host:port#remark`），实时自动拆填到表单各栏。
+    pub fn apply_smart_proxy_text(
+        &mut self,
+        raw: &str,
+        sync_smart_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw.trim();
+        let Some(ref mut modal) = self.proxy_modal else {
+            return;
+        };
+        if sync_smart_input {
+            let v = trimmed.to_string();
+            modal
+                .smart_input
+                .update(cx, |s, cx| s.set_value(v, window, cx));
+        }
+        if trimmed.is_empty() {
+            modal.smart_hint = None;
+            cx.notify();
+            return;
+        }
+        match crate::bridge::upstream::parse_upstream_url(trimmed) {
+            Ok(parsed) => {
+                modal.scheme = parsed.scheme;
+                let h = parsed.host.clone();
+                let p = parsed.port.to_string();
+                let u = parsed.username.clone().unwrap_or_default();
+                let pw = parsed.password.clone().unwrap_or_default();
+                modal.host.update(cx, |s, cx| s.set_value(h, window, cx));
+                modal.port.update(cx, |s, cx| s.set_value(p, window, cx));
+                modal
+                    .username
+                    .update(cx, |s, cx| s.set_value(u, window, cx));
+                modal
+                    .password
+                    .update(cx, |s, cx| s.set_value(pw, window, cx));
+
+                if let Some(ref rem) = parsed.remark {
+                    let cur_name = modal.name.read(cx).value().trim().to_string();
+                    let can_replace = cur_name.is_empty()
+                        || modal
+                            .auto_filled_name
+                            .as_deref()
+                            .is_some_and(|prev| prev == cur_name);
+                    if can_replace {
+                        let r = rem.clone();
+                        modal
+                            .name
+                            .update(cx, |s, cx| s.set_value(r.clone(), window, cx));
+                        modal.auto_filled_name = Some(r);
+                    }
+                }
+
+                let mut summary = format!(
+                    "已识别 {} · {}:{}",
+                    parsed.scheme.label(),
+                    parsed.host,
+                    parsed.port
+                );
+                if parsed.is_ipv6() {
+                    summary.push_str(" (IPv6)");
+                }
+                if let Some(ref u) = parsed.username {
+                    summary.push_str(&format!(" · 鉴权 {u}"));
+                }
+                if let Some(ref r) = parsed.remark {
+                    summary.push_str(&format!(" · 名称 {r}"));
+                }
+                modal.smart_hint = Some((true, summary));
+                modal.error = None;
+            }
+            Err(_) => {
+                modal.smart_hint = Some((
+                    false,
+                    "暂未匹配完整代理格式（支持 socks://base64@...#名、socks5://...、host:port:user:pass）"
+                        .into(),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn paste_smart_proxy_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.set_toast(ToastKind::Err, "剪贴板为空或不包含文本");
+            cx.notify();
+            return;
+        };
+        if self.proxy_modal.as_ref().is_some_and(|m| m.batch_mode) {
+            if let Some(ref mut pm) = self.proxy_modal {
+                pm.batch_text
+                    .update(cx, |s, cx| s.set_value(text, window, cx));
+                pm.error = None;
+            }
+            cx.notify();
+            return;
+        }
+        self.apply_smart_proxy_text(&text, true, window, cx);
     }
 
     pub fn submit_proxy_modal(&mut self, cx: &mut Context<Self>) {
@@ -2806,18 +3407,16 @@ impl Workspace {
             return;
         }
 
-        let name = modal.name.read(cx).value().trim().to_string();
+        let mut name = modal.name.read(cx).value().trim().to_string();
         let port_str = modal.local_port.read(cx).value().trim().to_string();
         let ext_str = modal.external_port.read(cx).value().trim().to_string();
-        let upstream = modal.upstream_url.read(cx).value().trim().to_string();
+        let host_raw = modal.host.read(cx).value().trim().to_string();
+        let upstream_port_str = modal.port.read(cx).value().trim().to_string();
+        let user_raw = modal.username.read(cx).value().trim().to_string();
+        let pass_raw = modal.password.read(cx).value().trim().to_string();
         let hop = modal.local_hop.read(cx).value().trim().to_string();
         let nature = modal.nature.read(cx).value().trim().to_string();
 
-        if name.is_empty() || upstream.is_empty() {
-            modal.error = Some("请填写出口名称与上游代理地址".into());
-            cx.notify();
-            return;
-        }
         let Ok(local_port) = port_str.parse::<u16>() else {
             modal.error = Some("内置监听端口必须是有效数字 (10900-10999)".into());
             cx.notify();
@@ -2835,11 +3434,64 @@ impl Workspace {
                 }
             }
         };
-        if modal.bridge_mode == BridgeMode::External && external_port.is_none() {
-            modal.error = Some("选择「复用已有 108XX」模式时请填写对应的外部端口号".into());
-            cx.notify();
-            return;
-        }
+
+        let upstream = if modal.bridge_mode == BridgeMode::External {
+            if external_port.is_none() {
+                modal.error = Some("选择「复用已有端口」模式时请填写对应的本机代理端口号".into());
+                cx.notify();
+                return;
+            }
+            if name.is_empty() {
+                name = format!("local-{}", external_port.unwrap());
+            }
+            format!("socks5://127.0.0.1:{}", external_port.unwrap())
+        } else {
+            // 托管模式：若用户把完整代理串直接贴进了「主机」框，也自动兜底解析
+            let built = if host_raw.contains("://")
+                || host_raw.contains('@')
+                || (upstream_port_str.is_empty() && host_raw.contains(':'))
+            {
+                match crate::bridge::upstream::parse_upstream_url(&host_raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        modal.error = Some(format!("代理地址解析失败: {e}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                let clean_host = host_raw
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim()
+                    .to_string();
+                if clean_host.is_empty() {
+                    modal.error = Some("请填写上游代理主机，或在顶部「智能识别」粘贴代理链接".into());
+                    cx.notify();
+                    return;
+                }
+                let Ok(up_port) = upstream_port_str.parse::<u16>() else {
+                    modal.error = Some("上游代理端口必须是有效数字 (1-65535)".into());
+                    cx.notify();
+                    return;
+                };
+                crate::bridge::upstream::ParsedUpstream {
+                    scheme: modal.scheme,
+                    host: clean_host,
+                    port: up_port,
+                    username: (!user_raw.is_empty()).then_some(user_raw),
+                    password: (!pass_raw.is_empty()).then_some(pass_raw),
+                    remark: None,
+                }
+            };
+            if name.is_empty() {
+                name = built
+                    .remark
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", built.host, built.port));
+            }
+            built.to_canonical_url()
+        };
 
         let existing = modal
             .editing_id
@@ -3192,6 +3844,35 @@ impl Workspace {
         self.refreshing_accounts.insert(account_id.clone());
         self.send_cmd(BackendCmd::VerifyAccountInBrowser(account_id));
         cx.notify();
+    }
+
+    /// 在账号专属隔离浏览器中打开 Google 地区关联修改表单（处理 UNSUPPORTED_LOCATION / 送中）。
+    pub fn trigger_change_region_in_browser(
+        &mut self,
+        account_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_open_account_browser(
+            account_id,
+            Some(crate::core::browser::COUNTRY_ASSOCIATION_URL.into()),
+            cx,
+        );
+    }
+
+    /// 乐观切换账号收藏（星标）状态并持久化至 SQLite。
+    pub fn toggle_account_starred(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let mut next = None;
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.starred = !acc.starred;
+            next = Some(acc.starred);
+        }
+        if let Some(starred) = next {
+            self.send_cmd(BackendCmd::ToggleAccountStarred {
+                account_id,
+                starred,
+            });
+            cx.notify();
+        }
     }
 
     /// 供「账号 / 代理桥 / 日志」页内筛选栏右侧复用的紧凑搜索框（从全局顶栏迁出，彻底消除顶栏窄屏重叠）。

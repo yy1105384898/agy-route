@@ -30,6 +30,8 @@ pub const DEFAULT_IDE_ROUTE_MODE: &str = "split";
 pub const DEFAULT_IDE_SPLIT_FALLBACK: &str = "auto";
 pub const DEFAULT_GEMINI_BRIDGE_PORT: u16 = 47645;
 pub const DEFAULT_GEMINI_BRIDGE_APPROVAL_WAIT_SECS: u32 = 30;
+pub const DEFAULT_GEMINI_BRIDGE_SSH_PORT: u16 = 22;
+pub const DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT: u16 = 14764;
 pub const GEMINI_WEB_APP_URL: &str = "https://gemini.google.com/app";
 /// 内嵌 Mihomo 内核默认控制端口（与现有 18920/18921/7890 物理隔离，冲突时自动顺延）
 pub const MIHOMO_CONTROL_PORT: u16 = 19920;
@@ -39,7 +41,7 @@ pub const MIHOMO_HOP_PORT: u16 = 11899;
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yy1105384898/agy-route/releases/latest";
 /// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
-pub const APP_BUILD_ID: &str = "20261215-03";
+pub const APP_BUILD_ID: &str = "20261216-01";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
@@ -47,6 +49,33 @@ pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
 pub const MIHOMO_SOURCE_PREFIX: &str = "mihomo:";
 /// 手动覆盖 `dialer-proxy` 为强制直连（清除订阅自带链式前置）的哨兵值
 pub const MIHOMO_DIALER_DIRECT_SENTINEL: &str = "__DIRECT__";
+
+/// Gemini Bridge 公网接入隧道模式：
+/// - `CloudflareQuick`：免费零配置临时隧道（每次重启随机 `*.trycloudflare.com`）；
+/// - `CloudflareNamed`：零 VPS 固定域名（用户自备 CF 域名与 Tunnel Token）；
+/// - `CustomReverseProxy`：自定义反代 / 自建固定域名（完全脱离 `cloudflared`，运行 `gemini-bridge serve --origin`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiBridgeTunnelMode {
+    #[default]
+    CloudflareQuick,
+    CloudflareNamed,
+    CustomReverseProxy,
+}
+
+impl GeminiBridgeTunnelMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::CloudflareQuick => "CF 临时隧道",
+            Self::CloudflareNamed => "CF 固定域名",
+            Self::CustomReverseProxy => "自定义反代",
+        }
+    }
+
+    pub fn requires_cloudflared(self) -> bool {
+        !matches!(self, Self::CustomReverseProxy)
+    }
+}
 
 /// 代理桥接工作模式：独立托管（10900-10999 双协议）或直连复用本机已有外部桥接端口（108XX）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -471,22 +500,86 @@ impl QuotaSnapshot {
             || self.ide_ineligible
     }
 
-    /// 供卡片徽章与 CLI 列表使用的简短异常标签（严格遵循 `banned > auth_expired > location > validation` 优先级）。
-    pub fn short_issue_badge(&self) -> Option<&'static str> {
-        let code = self
-            .ineligible_reason_code
+    /// 是否因 Google 账号地区关联不支持（送中 / UNSUPPORTED_LOCATION）受限。
+    pub fn is_location_restricted(&self) -> bool {
+        if self.is_banned() {
+            return false;
+        }
+        if let Some(code) = self.ineligible_reason_code.as_deref() {
+            let upper = code.trim().to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "UNSUPPORTED_LOCATION"
+                    | "REGION_NOT_SUPPORTED"
+                    | "LOCATION_NOT_SUPPORTED"
+                    | "COUNTRY_NOT_SUPPORTED"
+                    | "GEO_RESTRICTED"
+            ) {
+                return true;
+            }
+        }
+        for raw in [
+            self.ineligible_reason_message.as_deref(),
+            self.forbidden_reason.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("not currently available in your location")
+                || lower.contains("not available in your country")
+                || lower.contains("not available in your region")
+                || lower.contains("unsupported_location")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 是否需要完成 Google 账号验证挑战（排除已确认 TOS 永久封禁）。
+    pub fn is_validation_required(&self) -> bool {
+        if self.is_banned() {
+            return false;
+        }
+        if self.validation_required {
+            return true;
+        }
+        self.ineligible_reason_code
             .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("VALIDATION_REQUIRED"))
+    }
+
+    /// 是否为 Workspace / 教育 / 组织管理员受限账号（改区无效）。
+    pub fn is_org_restricted(&self) -> bool {
+        if self.is_banned() {
+            return false;
+        }
+        self.ineligible_reason_code.as_deref().is_some_and(|code| {
+            matches!(
+                code.trim().to_ascii_uppercase().as_str(),
+                "RESTRICTED_BY_ADMIN"
+                    | "WORKSPACE_NOT_SUPPORTED"
+                    | "INELIGIBLE_ACCOUNT_TYPE"
+                    | "ENTERPRISE_ACCOUNT_NOT_SUPPORTED"
+                    | "ADMIN_DISABLED"
+                    | "ORGANIZATION_RESTRICTED"
+            )
+        })
+    }
+
+    /// 供卡片徽章与 CLI 列表使用的简短异常标签（严格遵循 `banned > location > validation > org` 优先级）。
+    pub fn short_issue_badge(&self) -> Option<&'static str> {
         if self.is_banned() {
             Some("TOS封禁")
         } else if self.is_auth_expired() {
             Some("授权失效")
-        } else if code == "UNSUPPORTED_LOCATION" {
+        } else if self.is_location_restricted() {
             Some("地区受限")
-        } else if self.validation_required || code == "VALIDATION_REQUIRED" {
+        } else if self.is_validation_required() {
             Some("需验证")
+        } else if self.is_org_restricted() {
+            Some("组织受限")
         } else if self.ide_ineligible {
             Some("IDE不可用")
         } else if self.is_forbidden {
@@ -569,6 +662,9 @@ pub struct AccountRecord {
     /// 终端快捷命令短别名（如 `a`、`1`、`work` -> 自动生成 `agyr-a` / 可选 `agy-a`）
     #[serde(default)]
     pub cli_alias: String,
+    /// 是否已收藏（星标常用主力账号，便于在验证/异常后快速定位）
+    #[serde(default)]
+    pub starred: bool,
 }
 
 impl AccountRecord {
@@ -715,6 +811,14 @@ fn default_update_feed_url() -> String {
 
 fn default_proxy_kernel_engine() -> String {
     "singbox".to_string()
+}
+
+fn default_gemini_bridge_ssh_port() -> u16 {
+    DEFAULT_GEMINI_BRIDGE_SSH_PORT
+}
+
+fn default_gemini_bridge_ssh_remote_port() -> u16 {
+    DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -883,6 +987,9 @@ pub struct AppSettings {
     /// 启动 cloudflared 隧道时是否复用本地代理出站（默认关闭直连 Cloudflare Edge，直连受阻时可开启）
     #[serde(default)]
     pub gemini_bridge_use_proxy_for_tunnel: bool,
+    /// Gemini Bridge 公网接入隧道模式（CF 临时 / CF 固定域名 / 自定义反代）
+    #[serde(default)]
+    pub gemini_bridge_tunnel_mode: GeminiBridgeTunnelMode,
     /// 可选 Cloudflare Named Tunnel 固定公网 HTTPS Origin（如 https://bridge.example.com）
     #[serde(default)]
     pub gemini_bridge_named_origin: String,
@@ -892,19 +999,19 @@ pub struct AppSettings {
     /// 可选自定义内嵌 Mihomo (Clash Meta) 内核路径；留空自动查找同目录或 `<data_dir>/mihomo/`
     #[serde(default)]
     pub mihomo_executable: String,
-    /// 内嵌代理内核引擎：`"mihomo"`（默认）或 `"singbox"`（一键热切换，共用同一份订阅）
+    /// 内嵌代理内核引擎：`"singbox"`（默认）或 `"mihomo"`（一键热切换，共用同一份订阅）
     #[serde(default = "default_proxy_kernel_engine")]
     pub proxy_kernel_engine: String,
     /// 可选自定义内嵌 sing-box 内核路径；留空自动查找同目录或 `<data_dir>/singbox/`
     #[serde(default)]
     pub singbox_executable: String,
-    /// 内嵌 Mihomo 选作「内置前置跳板」(:11899) 的订阅 ID（空表示未配置）
+    /// 内嵌内核选作「内置前置跳板」(:11899) 的订阅 ID（空表示未配置）
     #[serde(default)]
     pub mihomo_hop_sub_id: String,
-    /// 内嵌 Mihomo 选作「内置前置跳板」(:11899) 的节点名称（空表示未配置）
+    /// 内嵌内核选作「内置前置跳板」(:11899) 的节点名称（空表示未配置）
     #[serde(default)]
     pub mihomo_hop_node_name: String,
-    /// 前置跳板离线自动接管（检测到外部本机代理如 Clash 7890 退出后，自动切入内置 Mihomo 前置或直连，防止反重力断网重启）
+    /// 前置跳板离线自动接管（检测到外部本机代理如 Clash 7890 退出后，自动切入内置前置或直连，防止反重力断网重启）
     #[serde(default = "default_true")]
     pub auto_hop_failover: bool,
     /// 启动后静默联网检查新版本（延迟 15 秒，不阻塞冷启动）
@@ -913,6 +1020,24 @@ pub struct AppSettings {
     /// 软件更新源 URL（支持 GitHub Releases API 或任意自建静态服务器 `latest.json`）
     #[serde(default = "default_update_feed_url")]
     pub update_feed_url: String,
+    /// 自定义反代 / 自建固定公网 HTTPS Origin（如 https://mcp.example.com，完全脱离 cloudflared）
+    #[serde(default)]
+    pub gemini_bridge_custom_origin: String,
+    /// 自定义反代模式下，是否由本机托管一条纯客户端 `ssh -N -R` 反向转发隧道（绝不修改远端 VPS 文件）
+    #[serde(default)]
+    pub gemini_bridge_ssh_tunnel_enabled: bool,
+    /// 本机 SSH 反向隧道目标（支持 ~/.ssh/config 别名或 user@host）
+    #[serde(default)]
+    pub gemini_bridge_ssh_target: String,
+    /// 本机 SSH 反向隧道端口（默认 22）
+    #[serde(default = "default_gemini_bridge_ssh_port")]
+    pub gemini_bridge_ssh_port: u16,
+    /// 远端 VPS 回环转发监听端口（默认 14764，仅绑定 127.0.0.1，供 VPS Caddy/Nginx 反代）
+    #[serde(default = "default_gemini_bridge_ssh_remote_port")]
+    pub gemini_bridge_ssh_remote_port: u16,
+    /// 可选 SSH 私钥路径（留空则自动复用系统默认私钥或 ~/.ssh/config）
+    #[serde(default)]
+    pub gemini_bridge_ssh_identity_file: String,
     #[serde(default)]
     pub extra: HashMap<String, String>,
 }
@@ -978,6 +1103,7 @@ impl Default for AppSettings {
             gemini_bridge_approval_wait_secs: DEFAULT_GEMINI_BRIDGE_APPROVAL_WAIT_SECS,
             gemini_bridge_auto_inject_addon: true,
             gemini_bridge_use_proxy_for_tunnel: false,
+            gemini_bridge_tunnel_mode: GeminiBridgeTunnelMode::CloudflareQuick,
             gemini_bridge_named_origin: String::new(),
             gemini_bridge_tunnel_token: String::new(),
             mihomo_executable: String::new(),
@@ -988,6 +1114,12 @@ impl Default for AppSettings {
             auto_hop_failover: true,
             auto_check_update: true,
             update_feed_url: default_update_feed_url(),
+            gemini_bridge_custom_origin: String::new(),
+            gemini_bridge_ssh_tunnel_enabled: false,
+            gemini_bridge_ssh_target: String::new(),
+            gemini_bridge_ssh_port: DEFAULT_GEMINI_BRIDGE_SSH_PORT,
+            gemini_bridge_ssh_remote_port: DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT,
+            gemini_bridge_ssh_identity_file: String::new(),
             extra: HashMap::new(),
         }
     }
@@ -1356,5 +1488,58 @@ mod tests {
         assert!(!snap.is_auth_expired());
         assert!(!snap.has_ide_issue());
         assert_eq!(snap.short_issue_badge(), None);
+    }
+
+    #[test]
+    fn quota_issue_classification_covers_location_validation_org_and_ban_precedence() {
+        // 1. 纯地区不支持（送中）
+        let loc = QuotaSnapshot {
+            ide_ineligible: true,
+            ineligible_reason_code: Some("UNSUPPORTED_LOCATION".into()),
+            ineligible_reason_message: Some(
+                "Your current account is not eligible for Antigravity, because it is not currently available in your location."
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(loc.is_location_restricted());
+        assert!(!loc.is_validation_required());
+        assert!(!loc.is_banned());
+        assert_eq!(loc.short_issue_badge(), Some("地区受限"));
+
+        // 2. 地区受限 + 需验证双重命中
+        let both = QuotaSnapshot {
+            ide_ineligible: true,
+            validation_required: true,
+            ineligible_reason_code: Some("UNSUPPORTED_LOCATION".into()),
+            validation_url: Some("https://accounts.google.com/v3/signin/continue".into()),
+            ..Default::default()
+        };
+        assert!(both.is_location_restricted());
+        assert!(both.is_validation_required());
+        assert_eq!(both.short_issue_badge(), Some("地区受限"));
+
+        // 3. 组织管理员限制（不误判为地区受限）
+        let org = QuotaSnapshot {
+            ide_ineligible: true,
+            ineligible_reason_code: Some("RESTRICTED_BY_ADMIN".into()),
+            ..Default::default()
+        };
+        assert!(org.is_org_restricted());
+        assert!(!org.is_location_restricted());
+        assert_eq!(org.short_issue_badge(), Some("组织受限"));
+
+        // 4. TOS 封禁优先级最高（压过地区/验证）
+        let banned = QuotaSnapshot {
+            ide_ineligible: true,
+            validation_required: true,
+            ineligible_reason_code: Some("UNSUPPORTED_LOCATION".into()),
+            ban_probe_status: Some("banned".into()),
+            ..Default::default()
+        };
+        assert!(banned.is_banned());
+        assert!(!banned.is_location_restricted());
+        assert!(!banned.is_validation_required());
+        assert_eq!(banned.short_issue_badge(), Some("TOS封禁"));
     }
 }

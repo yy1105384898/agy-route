@@ -1202,6 +1202,7 @@ mod tests {
             last_used_at: None,
             notes: String::new(),
             cli_alias: "w1".into(),
+            starred: false,
         };
 
         let mut settings = AppSettings::default();

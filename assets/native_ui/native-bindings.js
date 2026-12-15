@@ -41,7 +41,11 @@
     find('VP',s=>s.includes('headerRight:')&&s.includes('defaultCollapsed:')&&s.includes('forceExpanded:'));
     find('dq',s=>s.startsWith('({name:')&&s.includes('google-symbols')&&s.includes('Icon'));
     find('k0',s=>s.startsWith('({trigger:')&&s.includes('triggerVisible:')&&s.includes('onCollapseComplete:')&&s.includes('defaultExpanded:'));
-    find('Sy',(s,v)=>v.displayName==='CompactTooltipBaseUi');
+    const syMatches=functions.filter(e=>e.value?.displayName==='CompactTooltipBaseUi');
+    const syFallback=syMatches.length?syMatches:functions.filter(e=>e.value?.displayName==='CompactTooltip');
+    const syBySource=syFallback.length?syFallback:functions.filter(e=>e.source.includes('anchorToClosest:')&&e.source.includes('delayShow:')&&e.source.includes('openOnFocus:')&&e.source.includes('noFade:'));
+    const uniqueSy=[...new Map(syBySource.map(e=>[e.callable,e])).values()];
+    if(uniqueSy.length===1){names.Sy=uniqueSy[0].name;bindings.Sy=uniqueSy[0].value;}else missing.push(`Sy (${uniqueSy.map(e=>e.name).join(',')||'missing'})`);
     find('kT',s=>s.includes('ownsHighlight:')&&s.includes('onHighlightExit:')&&s.includes('onSearchQueryChange:'));
     find('lT',s=>s.includes('asChild:')&&s.includes('openOnHover:')&&s.includes('closeDelay:')&&s.includes('"data-no-drag"')&&s.length<1000);
     find('mT',s=>s.includes('collisionBoundary:')&&s.includes('pad:')&&s.includes('alignOffset:')&&s.includes('keepMounted:'));

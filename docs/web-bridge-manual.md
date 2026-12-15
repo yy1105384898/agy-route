@@ -115,20 +115,32 @@ agy-route-cli bridge remove-project gemini-bridge-sandbox
 # 4. 批准网页首次配对码
 agy-route-cli bridge approve <网页显示的配对码>
 
-# 5. 在终端前台单独运行受管隧道（按 Ctrl+C 优雅停止）
+# 5. 在终端前台单独运行受管服务（遵循界面所选模式：CF 临时 / CF 固定 / 自定义反代，按 Ctrl+C 优雅停止）
 agy-route-cli bridge tunnel
+# 或别名：
+agy-route-cli bridge serve
 
-# 6. 一键校验或自动修复缺失组件
+# 6. 一键端到端连通性自检（校验本机端口 + 公网 HTTPS 证书与反代回源，支持 --json）
+agy-route-cli bridge probe
+
+# 7. 一键校验或自动修复缺失组件（自定义反代模式默认跳过 cloudflared，如需补装可加 --with-cloudflared）
 agy-route-cli bridge install
 ```
 
 ---
 
-## 五、常见问题与进阶技巧（FAQ）
+## 五、三种公网接入模式与常见问题（FAQ）
 
-1. **Q：免费 Quick Tunnel 重启后网址变了怎么办？如何固定域名免重绑？**
-   - **免费临时隧道（默认）**：每次停止再重新启动隧道，`*.trycloudflare.com` 随机子域名会变化，需复制新的 `/mcp` 地址到 Gemini 网页更新一次连接并点一次配对码批准。平时只要不点「停止服务」（`agy-route` 最小化到菜单栏常驻），隧道会一直保持同一个地址。
-   - **进阶固定域名（Cloudflare Named Tunnel，一劳永逸免重绑）**：若你有托管在 Cloudflare 的域名，可在 Cloudflare Zero Trust 后台免费创建一个 Tunnel（将 Public Hostname 指向 `http://127.0.0.1:47645`），拿到 `Tunnel Token` 与 `https://你的子域名` 后写入 `~/.agy-route/agy-route.db` 的 `gemini_bridge_named_origin` 与 `gemini_bridge_tunnel_token`（后续重启永远固定同一 `/mcp` 地址）。
+1. **Q：如何摆脱 Cloudflare 临时隧道重启换域名，或者改用自己的 VPS 固定域名？**
+   在「Web 桥接 → 1. 本机 MCP 服务 & 公网 HTTPS 接入」可直接切换 3 种模式：
+   - **CF 临时隧道（默认）**：零配置试用，每次重启会分配新的 `*.trycloudflare.com` 域名。
+   - **CF 固定域名（零 VPS、免费）**：在 Cloudflare Zero Trust 后台建一个 Tunnel 指向 `http://127.0.0.1:47645`，将固定 HTTPS 域名和 `Tunnel Token` 填入界面保存即可（Token 仅存本机且不在界面明文回显），重启永远固定同一 `/mcp` 地址。
+   - **自定义反代（完全脱离 Cloudflare）**：适合已有 VPS + 域名的用户，**无需安装 `cloudflared`**：
+     1. 填入你自己的固定 HTTPS 域名（如 `https://mcp.example.com`）并点击「启动本地 MCP 服务」（底层以 `gemini-bridge serve --origin` 仅监听本机 `127.0.0.1:47645`）；
+     2. 由你自己在 VPS 上用 Caddy / Nginx（签发正规 CA HTTPS 证书）反代至回环端口（界面内置只读 `Caddyfile` / `Nginx` / `手动 SSH` / `frpc` 参考片段可一键复制，**`agy-route` 绝不主动修改用户 VPS 任何配置**）；
+     3. 可按需用你现有的 `frp` / Tailscale / 手动 SSH，或开启界面里的**可选开关「由本机托管 SSH 反向转发」**（仅本机发起纯客户端 `ssh -N -R 127.0.0.1:<远端端口>:127.0.0.1:47645`，要求已配置 SSH 免密公钥）；
+     4. 点击地址栏右侧 **「检测连通」**（或运行 `agy-route-cli bridge probe`）即可端到端验证本机监听、公网 TLS 证书和反代回源是否打通；
+     5. 固定域名就绪后，多个隔离 Camoufox 账号均可绑定同一固定 `/mcp` 入口，额度用完直接换号窗口接力，无需再改隧道配置。
 
 2. **Q：点击「启动隧道与 MCP 服务」后，如果因为网络波动迟迟刷不出 `trycloudflare.com` 地址怎么办？**
    - 本机默认采用直连 `--protocol http2`（TCP 443）连接 Cloudflare Edge（实测约 4.7 秒就绪）。若当前网络环境直连 Cloudflare 受阻，只需打开卡片下方的开关 **「Cloudflared 隧道经本机代理出站」**，再点一次 **「重启隧道」**，它会自动借道本机健康代理连接 Cloudflare（同时自动绕过 `127.0.0.1` 回环）。

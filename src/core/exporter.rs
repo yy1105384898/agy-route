@@ -229,6 +229,7 @@ mod tests {
             last_used_at: None,
             notes: "主力号".into(),
             cli_alias: "main".into(),
+            starred: false,
         }
     }
 

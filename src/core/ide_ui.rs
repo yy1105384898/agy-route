@@ -539,45 +539,6 @@ async fn attach_target_session_inner(
     let rev = css_revision.load(Ordering::SeqCst);
     let source = build_native_source(&target.origin, &declared_names, &pt_settings, &custom_css, rev);
 
-    let eval_res = client
-        .send(
-            "Runtime.evaluate",
-            json!({ "expression": source, "returnByValue": false }),
-            Duration::from_secs(8),
-        )
-        .await?;
-    if let Some(exc) = extract_cdp_exception(&eval_res) {
-        anyhow::bail!("Antigravity 前端注入脚本执行异常: {exc}");
-    }
-
-    // 检查 boot() 同步/异步阶段是否写入 __agyCompatibilityError（如新版本 DOM/组件签名缺失）
-    for attempt in 0..4 {
-        let probe_res = client
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": "({ pending: Boolean(globalThis.__agyNativeBootPending), compatError: String(globalThis.__agyCompatibilityError || '') })",
-                    "returnByValue": true
-                }),
-                Duration::from_secs(3),
-            )
-            .await?;
-        let still_pending = check_injection_probe_state(&probe_res)?;
-        if !still_pending || attempt == 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    // 确认当前页面注入无异常后再注册 NewDocument 脚本，防止不兼容版本在重载时持续抛错
-    let _ = client
-        .send(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": source }),
-            Duration::from_secs(5),
-        )
-        .await;
-
     // 先启动该窗口专属的 CDP 事件监听循环，确保注入脚本首帧发起的 `native.bridgeScope` / `native.installScopeHooks` 可立即得到响应
     let client_for_loop = client.clone();
     let target_id = target.id.clone();
@@ -660,13 +621,44 @@ async fn attach_target_session_inner(
         connected.store(!map.is_empty(), Ordering::SeqCst);
     });
 
-    client
+    let eval_res = client
         .send(
             "Runtime.evaluate",
             json!({ "expression": source, "returnByValue": false }),
             Duration::from_secs(8),
         )
         .await?;
+    if let Some(exc) = extract_cdp_exception(&eval_res) {
+        anyhow::bail!("Antigravity 前端注入脚本执行异常: {exc}");
+    }
+
+    // 检查 boot() 同步/异步阶段（含 native.bridgeScope 导出与 hook 安装）是否写入 __agyCompatibilityError
+    for attempt in 0..25 {
+        let probe_res = client
+            .send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({ pending: Boolean(globalThis.__agyNativeBootPending), compatError: String(globalThis.__agyCompatibilityError || '') })",
+                    "returnByValue": true
+                }),
+                Duration::from_secs(3),
+            )
+            .await?;
+        let still_pending = check_injection_probe_state(&probe_res)?;
+        if !still_pending || attempt == 24 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // 确认当前页面注入无异常后再注册 NewDocument 脚本，防止不兼容版本在重载时持续抛错
+    let _ = client
+        .send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source }),
+            Duration::from_secs(5),
+        )
+        .await;
 
     Ok(())
 }
@@ -1620,6 +1612,7 @@ struct OpenWithAppEntry {
     label: String,
     kind: &'static str,
     icon: &'static str,
+    #[allow(dead_code)]
     exe: Option<PathBuf>,
 }
 
@@ -2617,6 +2610,7 @@ mod tests {
             last_used_at: None,
             notes: "主力".into(),
             cli_alias: String::new(),
+            starred: false,
         };
         let payload = build_powertools_accounts_payload(
             std::slice::from_ref(&acc),

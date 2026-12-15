@@ -172,6 +172,7 @@ pub fn find_agy_executable(settings: &AppSettings) -> PathBuf {
         }
         std_candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
         std_candidates.push(PathBuf::from("/usr/local/bin/agy"));
+        std_candidates.push(PathBuf::from("/usr/bin/agy"));
         for p in std_candidates {
             if p.is_file() {
                 return p;
@@ -1252,7 +1253,7 @@ pub fn encode_powershell_utf16le(script: &str) -> String {
     STANDARD.encode(bytes)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn posix_single_quote_escape(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }

@@ -13,6 +13,7 @@ use crate::core::models::{
 
 const DPAPI_PREFIX: &str = "dpapi_v1:";
 const MAC_CRYPTO_PREFIX: &str = "mac_cc_v1:";
+const LINUX_AES_PREFIX: &str = "linux_aes_v1:";
 
 /// 解析运行数据目录：优先 `AGY_ROUTE_DATA_DIR`（兼容旧 `AGY_SWITCH_DATA_DIR` / `AG_SWITCH_DATA_DIR`），
 /// 默认 `%USERPROFILE%\.agy-route`；若新目录尚未建立且旧目录 `.agy-switch` 或 `.ag-switcher` 已存在，则平滑沿用旧目录防丢数据。
@@ -45,11 +46,13 @@ pub fn resolve_data_dir() -> Result<PathBuf> {
 
 /// 敏感字段本地保护：
 /// - Windows：通过当前用户作用域 DPAPI 加密（`dpapi_v1:`）；
-/// - macOS：通过 CommonCrypto AES-256-CBC + HMAC-SHA256 结合本机硬件指纹派生密钥加密（`mac_cc_v1:`），避免明文落盘且免钥匙串重复授权弹窗。
+/// - macOS：通过 CommonCrypto AES-256-CBC + HMAC-SHA256 结合本机硬件指纹派生密钥加密（`mac_cc_v1:`）；
+/// - Linux：通过 `<data_dir>/.master.key`（0600 原子建锁随机 32 字节密钥）+ AES-256-GCM 加密（`linux_aes_v1:`）。
 pub fn protect_secret(plain: &str) -> Result<String> {
     if plain.is_empty()
         || plain.starts_with(DPAPI_PREFIX)
         || plain.starts_with(MAC_CRYPTO_PREFIX)
+        || plain.starts_with(LINUX_AES_PREFIX)
     {
         return Ok(plain.to_string());
     }
@@ -65,7 +68,8 @@ pub fn protect_secret(plain: &str) -> Result<String> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        Ok(plain.to_string())
+        let encrypted = linux_crypto::protect(plain.as_bytes())?;
+        Ok(format!("{LINUX_AES_PREFIX}{}", STANDARD.encode(encrypted)))
     }
 }
 
@@ -85,7 +89,7 @@ pub fn unprotect_secret(stored: &str) -> Result<String> {
         #[cfg(not(windows))]
         {
             let _ = b64;
-            bail!("非 Windows 平台无法解密 Windows DPAPI 密文（请在当前设备重新导入节点或重新登录账号）");
+            bail!("非 Windows 平台无法解密 Windows DPAPI 密文（请在原设备用 `agy-route-cli bundle export` 导出加密同步包再导入）");
         }
     }
     if let Some(b64) = stored.strip_prefix(MAC_CRYPTO_PREFIX) {
@@ -100,7 +104,22 @@ pub fn unprotect_secret(stored: &str) -> Result<String> {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = b64;
-            bail!("非 macOS 平台无法解密 macOS 本机加密凭据（请在当前设备重新导入节点或重新登录账号）");
+            bail!("非 macOS 平台无法解密 macOS 本机加密凭据（请在原设备用 `agy-route-cli bundle export` 导出加密同步包再导入）");
+        }
+    }
+    if let Some(b64) = stored.strip_prefix(LINUX_AES_PREFIX) {
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let raw = STANDARD
+                .decode(b64)
+                .context("Base64 解码 Linux 凭据密文失败")?;
+            let plain = linux_crypto::unprotect(&raw)?;
+            return String::from_utf8(plain).context("Linux 凭据解密结果不是合法 UTF-8");
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let _ = b64;
+            bail!("当前平台无法直接解密 Linux 本机加密凭据（请在原设备用 `agy-route-cli bundle export` 导出加密同步包再导入）");
         }
     }
     Ok(stored.to_string())
@@ -493,6 +512,140 @@ mod mac_crypto {
     }
 }
 
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+mod linux_crypto {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use anyhow::{Result, anyhow, bail};
+    use rand::RngCore;
+
+    const NONCE_LEN: usize = 12;
+
+    pub fn protect_with_key(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
+        let cipher = Aes256Gcm::new_from_slice(key)
+            .map_err(|_| anyhow!("初始化 Linux AES-256-GCM 密钥失败"))?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher
+            .encrypt(nonce, plain)
+            .map_err(|_| anyhow!("Linux AES-256-GCM 加密失败"))?;
+        let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn unprotect_with_key(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>> {
+        if blob.len() < NONCE_LEN + 16 {
+            bail!("Linux 加密凭据长度非法");
+        }
+        let cipher = Aes256Gcm::new_from_slice(key)
+            .map_err(|_| anyhow!("初始化 Linux AES-256-GCM 密钥失败"))?;
+        let nonce = Nonce::from_slice(&blob[..NONCE_LEN]);
+        let plain = cipher
+            .decrypt(nonce, &blob[NONCE_LEN..])
+            .map_err(|_| anyhow!("Linux 加密凭据完整性校验失败（.master.key 不匹配或密文损坏）"))?;
+        Ok(plain)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn load_or_create_key() -> Result<[u8; 32]> {
+        use anyhow::Context;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::sync::OnceLock;
+
+        static CACHE: OnceLock<[u8; 32]> = OnceLock::new();
+        if let Some(cached) = CACHE.get() {
+            return Ok(*cached);
+        }
+
+        let dir = super::resolve_data_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let key_path = dir.join(".master.key");
+        if let Ok(bytes) = std::fs::read(&key_path) {
+            if bytes.len() == 32 {
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                let _ = CACHE.set(arr);
+                return Ok(arr);
+            }
+        }
+
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        let tmp_path = dir.join(format!(".master.key.{}.tmp", std::process::id()));
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .with_context(|| format!("创建 Linux 本地主密钥失败: {}", tmp_path.display()))?;
+            f.write_all(&key)?;
+            f.sync_all()?;
+        }
+        let final_key = match std::fs::hard_link(&tmp_path, &key_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                key
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                let existing = std::fs::read(&key_path)
+                    .with_context(|| format!("读取已有 Linux 本地主密钥失败: {}", key_path.display()))?;
+                if existing.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&existing);
+                    arr
+                } else {
+                    bail!(
+                        "现有本地主密钥 {} 长度异常 ({} 字节)，已拒绝覆盖",
+                        key_path.display(),
+                        existing.len()
+                    );
+                }
+            }
+            Err(_) => {
+                if key_path.exists() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let existing = std::fs::read(&key_path)?;
+                    if existing.len() == 32 {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&existing);
+                        arr
+                    } else {
+                        bail!("现有本地主密钥长度异常 ({} 字节)", existing.len());
+                    }
+                } else {
+                    std::fs::rename(&tmp_path, &key_path)?;
+                    let _ =
+                        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                    key
+                }
+            }
+        };
+        let _ = CACHE.set(final_key);
+        Ok(final_key)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>> {
+        let key = load_or_create_key()?;
+        protect_with_key(&key, plain)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>> {
+        let key = load_or_create_key()?;
+        unprotect_with_key(&key, blob)
+    }
+}
+
 /// 本地控制面 HTTP API（`127.0.0.1:18920`）共享鉴权令牌文件路径。
 pub fn control_token_path(data_dir: &Path) -> PathBuf {
     data_dir.join("control.token")
@@ -569,19 +722,20 @@ fn drop_bound_proxy_unique(conn: &Connection) -> Result<()> {
             notes TEXT NOT NULL DEFAULT '',
             browser_profile_dir TEXT,
             cli_alias TEXT NOT NULL DEFAULT '',
+            starred INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (bound_proxy_id) REFERENCES proxies(id) ON DELETE SET NULL
         );
         INSERT INTO accounts_shared (
             id, email, name, access_token_enc, refresh_token_enc, expiry_timestamp,
             id_token_enc, project_id, oauth_client_key, bound_proxy_id,
             device_profile_json, quota_json, disabled, disabled_reason,
-            created_at, last_used_at, notes, browser_profile_dir, cli_alias
+            created_at, last_used_at, notes, browser_profile_dir, cli_alias, starred
         )
         SELECT
             id, email, name, access_token_enc, refresh_token_enc, expiry_timestamp,
             id_token_enc, project_id, oauth_client_key, bound_proxy_id,
             device_profile_json, quota_json, disabled, disabled_reason,
-            created_at, last_used_at, notes, browser_profile_dir, cli_alias
+            created_at, last_used_at, notes, browser_profile_dir, cli_alias, starred
         FROM accounts;
         DROP TABLE accounts;
         ALTER TABLE accounts_shared RENAME TO accounts;
@@ -762,6 +916,7 @@ impl Store {
                 notes TEXT NOT NULL DEFAULT '',
                 browser_profile_dir TEXT,
                 cli_alias TEXT NOT NULL DEFAULT '',
+                starred INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (bound_proxy_id) REFERENCES proxies(id) ON DELETE SET NULL
             );
 
@@ -817,6 +972,7 @@ impl Store {
             "ALTER TABLE proxies ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
             "ALTER TABLE accounts ADD COLUMN browser_profile_dir TEXT",
             "ALTER TABLE accounts ADD COLUMN cli_alias TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE accounts ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -1217,7 +1373,7 @@ impl Store {
             "SELECT id, email, name, access_token_enc, refresh_token_enc, expiry_timestamp,
                     id_token_enc, project_id, oauth_client_key, bound_proxy_id,
                     device_profile_json, quota_json, disabled, disabled_reason,
-                    created_at, last_used_at, notes, browser_profile_dir, cli_alias
+                    created_at, last_used_at, notes, browser_profile_dir, cli_alias, starred
              FROM accounts ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1241,6 +1397,7 @@ impl Store {
                 row.get::<_, String>(16)?,
                 row.get::<_, Option<String>>(17)?,
                 row.get::<_, String>(18).unwrap_or_default(),
+                row.get::<_, i64>(19).unwrap_or(0) != 0,
             ))
         })?;
         let mut out = Vec::new();
@@ -1265,6 +1422,7 @@ impl Store {
                 notes,
                 browser_profile_dir,
                 cli_alias,
+                starred,
             ) = r?;
             let access_token = unprotect_secret(&access_enc)?;
             let refresh_token = unprotect_secret(&refresh_enc)?;
@@ -1299,6 +1457,7 @@ impl Store {
                 last_used_at,
                 notes,
                 cli_alias,
+                starred,
             });
         }
         Ok(out)
@@ -1337,8 +1496,8 @@ impl Store {
                 id, email, name, access_token_enc, refresh_token_enc, expiry_timestamp,
                 id_token_enc, project_id, oauth_client_key, bound_proxy_id,
                 device_profile_json, quota_json, disabled, disabled_reason,
-                created_at, last_used_at, notes, browser_profile_dir, cli_alias
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                created_at, last_used_at, notes, browser_profile_dir, cli_alias, starred
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
             ON CONFLICT(id) DO UPDATE SET
                 email = excluded.email,
                 name = excluded.name,
@@ -1356,7 +1515,8 @@ impl Store {
                 last_used_at = excluded.last_used_at,
                 notes = excluded.notes,
                 browser_profile_dir = excluded.browser_profile_dir,
-                cli_alias = excluded.cli_alias",
+                cli_alias = excluded.cli_alias,
+                starred = excluded.starred",
             params![
                 acc.id,
                 acc.email.trim(),
@@ -1377,6 +1537,7 @@ impl Store {
                 acc.notes,
                 acc.browser_profile_dir,
                 acc.cli_alias.trim().to_ascii_lowercase(),
+                if acc.starred { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -1415,6 +1576,19 @@ impl Store {
         let affected = conn.execute(
             "UPDATE accounts SET notes = ?1 WHERE id = ?2",
             params![notes.trim(), account_id],
+        )?;
+        if affected == 0 {
+            bail!("账号不存在: {account_id}");
+        }
+        Ok(())
+    }
+
+    /// 轻量切换账号收藏（星标）状态（局部更新单列，避免覆盖并发刷新）。
+    pub fn set_account_starred(&self, account_id: &str, starred: bool) -> Result<()> {
+        let conn = self.conn()?;
+        let affected = conn.execute(
+            "UPDATE accounts SET starred = ?1 WHERE id = ?2",
+            params![if starred { 1 } else { 0 }, account_id],
         )?;
         if affected == 0 {
             bail!("账号不存在: {account_id}");
@@ -1642,6 +1816,7 @@ mod tests {
             last_used_at: None,
             notes: String::new(),
             cli_alias: String::new(),
+            starred: false,
         };
         store.upsert_account(&a1).expect("upsert a1");
 
@@ -1723,10 +1898,15 @@ mod tests {
         let acc = store.get_account("a1").unwrap().unwrap();
         assert_eq!(acc.browser_profile_dir.as_deref(), Some(r"C:\profiles\p1"));
         assert_eq!(acc.cli_alias, "");
+        assert!(!acc.starred);
 
-        // 迁移后可更新 cli_alias 且支持多号共享同一代理 p1
+        // 迁移后可更新 cli_alias、收藏状态且支持多号共享同一代理 p1
         store.update_account_cli_alias("a1", "main").unwrap();
         assert_eq!(store.get_account("a1").unwrap().unwrap().cli_alias, "main");
+        store.set_account_starred("a1", true).unwrap();
+        assert!(store.get_account("a1").unwrap().unwrap().starred);
+        store.set_account_starred("a1", false).unwrap();
+        assert!(!store.get_account("a1").unwrap().unwrap().starred);
 
         let mut acc2 = acc.clone();
         acc2.id = "a2".into();
@@ -1741,6 +1921,7 @@ mod tests {
     #[test]
     fn secret_protection_encrypts_non_empty_and_rejects_tampering() {
         let sample = "1//0g_secret_refresh_token_demo_value";
+        #[allow(unused_variables)]
         let protected = protect_secret(sample).expect("protect secret");
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -1774,5 +1955,24 @@ mod tests {
         }
         let roundtrip = unprotect_secret(&protect_secret(sample).unwrap()).expect("unprotect");
         assert_eq!(roundtrip, sample);
+    }
+
+    #[test]
+    fn linux_aes_gcm_roundtrip_and_tamper_detection() {
+        let key = [0x42u8; 32];
+        let secret = b"1//0gTEST_LINUX_REFRESH_TOKEN_998877";
+        let blob = linux_crypto::protect_with_key(&key, secret).expect("encrypt");
+        assert_eq!(
+            linux_crypto::unprotect_with_key(&key, &blob).expect("decrypt"),
+            secret
+        );
+        // 篡改密文任意字节必须失败
+        let mut tampered = blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(linux_crypto::unprotect_with_key(&key, &tampered).is_err());
+        // 错误密钥必须失败
+        let wrong_key = [0x99u8; 32];
+        assert!(linux_crypto::unprotect_with_key(&wrong_key, &blob).is_err());
     }
 }

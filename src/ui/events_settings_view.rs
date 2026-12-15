@@ -761,7 +761,7 @@ pub fn render_settings(
             .cursor_pointer()
     };
 
-    let categories: [(SettingsSection, &'static str, &'static str, CatalogIcon); 4] = [
+    let categories: [(SettingsSection, &'static str, &'static str, CatalogIcon); 5] = [
         (
             SettingsSection::General,
             "settings-cat-general",
@@ -779,6 +779,12 @@ pub fn render_settings(
             "settings-cat-browser",
             "隔离浏览器",
             CatalogIcon::Globe,
+        ),
+        (
+            SettingsSection::Sync,
+            "settings-cat-sync",
+            "跨端同步",
+            CatalogIcon::RefreshCw,
         ),
         (
             SettingsSection::Security,
@@ -1720,6 +1726,372 @@ pub fn render_settings(
                             "Profile 存储目录",
                             Input::new(&ws.settings_form.browser_profiles_dir),
                         ))),
+                )
+                .into_any_element()
+        }
+        SettingsSection::Sync => {
+            let busy = ws.bundle_busy;
+            let with_profiles = ws.bundle_export_with_profiles;
+            let replace_mode = ws.bundle_import_replace;
+            let sync_hop = ws.bundle_import_sync_hop;
+            let this_prof = this.clone();
+            let this_exp = this.clone();
+            let this_mode_merge = this.clone();
+            let this_mode_rep = this.clone();
+            let this_hop = this.clone();
+            let this_imp = this.clone();
+
+            v_flex()
+                .w_full()
+                .gap(px(14.))
+                .child(
+                    card_shell()
+                        .child(section_header(
+                            CatalogIcon::Download,
+                            "导出跨端加密同步包 (.agybundle)",
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child(format!(
+                                    "使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 端到端加密，可将当前 {} 个代理、{} 个账号凭据、设备指纹与接力顺位无缝迁移至 macOS / Linux 无头端或其他 Windows 主机。",
+                                    ws.proxies.len(),
+                                    ws.accounts.len()
+                                )),
+                        )
+                        .child(field(
+                            "加密口令",
+                            Input::new(&ws.bundle_export_pass_input).mask_toggle(),
+                        ))
+                        .child(
+                            setting_row_base("toggle-bundle-with-profiles")
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_prof.update(cx, |w, cx| {
+                                        w.bundle_export_with_profiles =
+                                            !w.bundle_export_with_profiles;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child("附带 Camoufox 浏览器登录态"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("迁移到 Linux 无头 VPS / 平板时建议保持关闭，体积更小（约几十 KB）"),
+                                        ),
+                                )
+                                .child(toggle_switch(with_profiles, palette)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .child(
+                                    h_flex()
+                                        .id("btn-export-sync-bundle")
+                                        .test_support()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .px(px(14.))
+                                        .py(px(7.5))
+                                        .rounded_lg()
+                                        .bg(palette.brand_gradient())
+                                        .shadow(palette.button_shadow())
+                                        .cursor(if busy {
+                                            CursorStyle::Arrow
+                                        } else {
+                                            CursorStyle::PointingHand
+                                        })
+                                        .opacity(if busy { 0.55 } else { 1.0 })
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.primary_fg)
+                                        .on_click(move |_, _, cx| {
+                                            if busy {
+                                                return;
+                                            }
+                                            let _ = this_exp.update(cx, |w, cx| {
+                                                let pass = w
+                                                    .bundle_export_pass_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if pass.chars().count() < 4 {
+                                                    w.set_toast(
+                                                        ToastKind::Err,
+                                                        "请先输入至少 4 位加密口令",
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                w.bundle_busy = true;
+                                                let with_bp = w.bundle_export_with_profiles;
+                                                w.send_cmd(BackendCmd::ExportSyncBundle {
+                                                    passphrase: pass,
+                                                    with_browser_profiles: with_bp,
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(lucide_icon(
+                                            CatalogIcon::Download,
+                                            13.,
+                                            palette.primary_fg,
+                                        ))
+                                        .child(if busy {
+                                            "处理中…"
+                                        } else {
+                                            "加密导出 .agybundle"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    card_shell()
+                        .child(section_header(
+                            CatalogIcon::FolderInput,
+                            "导入跨端加密同步包 (.agybundle)",
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_muted)
+                                .child("解密后自动以本机原生密钥重新加密落盘；跨系统导入默认保留本机前置跳板，不会误串其他设备的本地代理端口。"),
+                        )
+                        .child(field(
+                            "解密口令",
+                            Input::new(&ws.bundle_import_pass_input).mask_toggle(),
+                        ))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px(px(12.))
+                                .py(px(9.))
+                                .rounded_xl()
+                                .bg(palette.muted_surface_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child("导入模式"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("智能合并按邮箱与出口地址去重更新；覆盖替换将清空本机现有号池"),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .p(px(3.))
+                                        .gap(px(2.))
+                                        .rounded_lg()
+                                        .bg(palette.subtle_bg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .child(
+                                            div()
+                                                .id("bundle-mode-merge")
+                                                .px(px(10.))
+                                                .py(px(4.))
+                                                .rounded_md()
+                                                .bg(if !replace_mode {
+                                                    palette.card_solid_bg
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(if !replace_mode {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if !replace_mode {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = this_mode_merge.update(cx, |w, cx| {
+                                                        w.bundle_import_replace = false;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child("智能合并"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("bundle-mode-replace")
+                                                .px(px(10.))
+                                                .py(px(4.))
+                                                .rounded_md()
+                                                .bg(if replace_mode {
+                                                    palette.err_tint
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(if replace_mode {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if replace_mode {
+                                                    palette.status_err
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = this_mode_rep.update(cx, |w, cx| {
+                                                        w.bundle_import_replace = true;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child("覆盖替换"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            setting_row_base("toggle-bundle-sync-hop")
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_hop.update(cx, |w, cx| {
+                                        w.bundle_import_sync_hop = !w.bundle_import_sync_hop;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child("同步来源端前置代理跳板"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("仅同系统完全镜像迁移时建议开启，默认关闭以保留本机前置代理设置"),
+                                        ),
+                                )
+                                .child(toggle_switch(sync_hop, palette)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .child(
+                                    h_flex()
+                                        .id("btn-import-sync-bundle")
+                                        .test_support()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .px(px(14.))
+                                        .py(px(7.5))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(if replace_mode {
+                                            palette.status_err.opacity(0.55)
+                                        } else {
+                                            palette.border_strong
+                                        })
+                                        .bg(if replace_mode {
+                                            palette.err_tint
+                                        } else {
+                                            palette.card_solid_bg
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if replace_mode {
+                                                palette.err_tint
+                                            } else {
+                                                palette.subtle_bg
+                                            })
+                                        })
+                                        .cursor(if busy {
+                                            CursorStyle::Arrow
+                                        } else {
+                                            CursorStyle::PointingHand
+                                        })
+                                        .opacity(if busy { 0.55 } else { 1.0 })
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if replace_mode {
+                                            palette.status_err
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            if busy {
+                                                return;
+                                            }
+                                            let _ = this_imp.update(cx, |w, cx| {
+                                                let pass = w
+                                                    .bundle_import_pass_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if pass.chars().count() < 4 {
+                                                    w.set_toast(
+                                                        ToastKind::Err,
+                                                        "请先输入同步包解密口令（至少 4 位）",
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                w.bundle_busy = true;
+                                                let rep = w.bundle_import_replace;
+                                                let sh = w.bundle_import_sync_hop;
+                                                w.send_cmd(BackendCmd::ImportSyncBundle {
+                                                    passphrase: pass,
+                                                    replace: rep,
+                                                    sync_local_hop: sh,
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(lucide_icon(
+                                            CatalogIcon::FolderInput,
+                                            13.,
+                                            if replace_mode {
+                                                palette.status_err
+                                            } else {
+                                                palette.text_primary
+                                            },
+                                        ))
+                                        .child(if busy {
+                                            "处理中…"
+                                        } else {
+                                            "选择 .agybundle 导入"
+                                        }),
+                                ),
+                        ),
                 )
                 .into_any_element()
         }

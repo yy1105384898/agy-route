@@ -16,6 +16,9 @@ use crate::core::storage::Store;
 
 /// Antigravity 账号申诉入口（与官方保持一致）。
 pub const APPEAL_URL: &str = "https://antigravity.google.com/appeal";
+/// Google 账号地区关联修改表单（不带 `/u/N/` 多账号槽位，自动匹配隔离浏览器内已登录单账号）。
+pub const COUNTRY_ASSOCIATION_URL: &str =
+    "https://policies.google.com/country-association-form?pageId=none&source=policies-site";
 const CAMOUFOX_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/daijro/camoufox/releases/latest";
 

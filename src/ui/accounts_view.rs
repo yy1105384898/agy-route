@@ -110,7 +110,7 @@ pub fn render(
     let this_table = this.clone();
     let this_import = this.clone();
     let this_batch_import = this.clone();
-    let this_export = this.clone();
+    let this_batch_export = this.clone();
     let this_relay_order = this.clone();
     let this_refresh_all = this.clone();
     let ordered_count = ws
@@ -348,8 +348,7 @@ pub fn render(
                 )
                 .child(
                     h_flex()
-                        .id("btn-acc-export")
-                        .test_support()
+                        .id("btn-acc-batch-export")
                         .items_center()
                         .gap(px(5.))
                         .px(px(10.))
@@ -364,16 +363,16 @@ pub fn render(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .on_click(move |_, _, cx| {
-                            let _ = this_export.update(cx, |w, cx| {
-                                w.open_export_modal(cx);
+                            let _ = this_batch_export.update(cx, |w, cx| {
+                                w.open_export_filtered_modal(cx);
                             });
                         })
                         .child(lucide_icon(
                             CatalogIcon::Download,
-                            13.,
-                            palette.accent_indigo,
+                            12.5,
+                            palette.text_secondary,
                         ))
-                        .child("导出凭证"),
+                        .child("导出"),
                 )
                 .child(
                     h_flex()
@@ -451,6 +450,7 @@ pub fn render(
                     .text_color(palette.text_primary)
                     .on_click(move |_, window, cx| {
                         let _ = this_reset_flt.update(cx, |w, cx| {
+                            w.account_starred_only = false;
                             w.account_status_filter = AccountStatusFilter::All;
                             w.account_model_filter = AccountModelFilter::All;
                             w.account_tier_filter = AccountTierFilter::All;
@@ -516,7 +516,7 @@ pub fn render(
             )
 }
 
-/// 紧凑多维组合筛选栏：「高配可用」一键预设 + 模型 / 状态 / 等级三个下拉菜单 + 搜索框。
+/// 紧凑多维组合筛选栏：「高配可用」「收藏」一键开关 + 模型 / 状态 / 等级三个下拉菜单 + 搜索框。
 fn render_account_filter_bar(
     ws: &Workspace,
     this: &Entity<Workspace>,
@@ -524,11 +524,15 @@ fn render_account_filter_bar(
 ) -> impl IntoElement {
     let flagship_active = ws.is_flagship_preset_active();
     let flagship_count = ws.count_accounts_for(
+        false,
         AccountStatusFilter::Healthy,
         AccountModelFilter::Advanced,
         AccountTierFilter::All,
     );
+    let starred_active = ws.account_starred_only;
+    let starred_count = ws.starred_account_count();
     let this_preset = this.clone();
+    let this_starred = this.clone();
 
     let preset_btn = h_flex()
         .id("acc-flt-preset-flagship")
@@ -564,10 +568,12 @@ fn render_account_filter_bar(
             let _ = this_preset.update(cx, |w, cx| {
                 w.account_filter_menu = None;
                 if w.is_flagship_preset_active() {
+                    w.account_starred_only = false;
                     w.account_status_filter = AccountStatusFilter::All;
                     w.account_model_filter = AccountModelFilter::All;
                     w.account_tier_filter = AccountTierFilter::All;
                 } else {
+                    w.account_starred_only = false;
                     w.account_status_filter = AccountStatusFilter::Healthy;
                     w.account_model_filter = AccountModelFilter::Advanced;
                     w.account_tier_filter = AccountTierFilter::All;
@@ -617,6 +623,97 @@ fn render_account_filter_bar(
                     palette.text_muted
                 })
                 .child(flagship_count.to_string()),
+        );
+
+    let starred_btn = h_flex()
+        .id("acc-flt-preset-starred")
+        .test_support()
+        .h(px(30.))
+        .px(px(10.))
+        .gap(px(5.))
+        .items_center()
+        .rounded_lg()
+        .border_1()
+        .border_color(if starred_active {
+            palette.status_warn.opacity(0.55)
+        } else {
+            palette.border
+        })
+        .bg(if starred_active {
+            palette.warn_tint
+        } else {
+            palette.card_solid_bg
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(if starred_active {
+                palette.warn_tint
+            } else {
+                palette.subtle_bg
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |_, _, cx| {
+            let _ = this_starred.update(cx, |w, cx| {
+                w.account_filter_menu = None;
+                if w.account_starred_only {
+                    w.account_starred_only = false;
+                } else {
+                    // 切到收藏视图时自动清除「高配可用」健康限制，确保刚掉进验证/异常的收藏号立即可见
+                    if w.is_flagship_preset_active() {
+                        w.account_status_filter = AccountStatusFilter::All;
+                        w.account_model_filter = AccountModelFilter::All;
+                        w.account_tier_filter = AccountTierFilter::All;
+                    }
+                    w.account_starred_only = true;
+                }
+                cx.notify();
+            });
+        })
+        .child(lucide_icon(
+            CatalogIcon::Star,
+            12.,
+            if starred_active {
+                palette.status_warn
+            } else {
+                palette.text_secondary
+            },
+        ))
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(if starred_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if starred_active {
+                    palette.status_warn
+                } else {
+                    palette.text_primary
+                })
+                .child("收藏"),
+        )
+        .child(
+            div()
+                .px(px(5.5))
+                .py(px(0.5))
+                .rounded_full()
+                .bg(if starred_active {
+                    palette.status_warn.opacity(0.16)
+                } else {
+                    palette.subtle_bg
+                })
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if starred_active {
+                    palette.status_warn
+                } else {
+                    palette.text_muted
+                })
+                .child(starred_count.to_string()),
         );
 
     let render_menu_row = |id: &'static str,
@@ -817,13 +914,14 @@ fn render_account_filter_bar(
             .into_any_element()
     };
 
+    let cur_starred = ws.account_starred_only;
     let cur_status = ws.account_status_filter;
     let cur_model = ws.account_model_filter;
     let cur_tier = ws.account_tier_filter;
 
     // 模型下拉菜单（按模型价值分层：综合高配 / 具体模型 / 无高级模型）
     let model_row = |id: &'static str, m: AccountModelFilter| {
-        let cnt = ws.count_accounts_for(cur_status, m, cur_tier);
+        let cnt = ws.count_accounts_for(cur_starred, cur_status, m, cur_tier);
         render_menu_row(
             id,
             m.label(),
@@ -853,9 +951,9 @@ fn render_account_filter_bar(
         ],
     );
 
-    // 状态下拉菜单
+    // 状态下拉菜单（细化异常分类：全部异常 / 需验证 / 地区受限 / TOS 封禁）
     let status_row = |id: &'static str, s: AccountStatusFilter| {
-        let cnt = ws.count_accounts_for(s, cur_model, cur_tier);
+        let cnt = ws.count_accounts_for(cur_starred, s, cur_model, cur_tier);
         render_menu_row(
             id,
             s.label(),
@@ -870,19 +968,24 @@ fn render_account_filter_bar(
         "状态",
         cur_status.short_label(),
         cur_status != AccountStatusFilter::All,
-        172.,
+        196.,
         vec![
             status_row("acc-s-all", AccountStatusFilter::All),
             status_row("acc-s-healthy", AccountStatusFilter::Healthy),
             status_row("acc-s-unbound", AccountStatusFilter::Unbound),
+            divider(),
             status_row("acc-s-issue", AccountStatusFilter::Issue),
+            status_row("acc-s-validation", AccountStatusFilter::Validation),
+            status_row("acc-s-location", AccountStatusFilter::Location),
+            status_row("acc-s-banned", AccountStatusFilter::Banned),
+            divider(),
             status_row("acc-s-disabled", AccountStatusFilter::Disabled),
         ],
     );
 
     // 等级下拉菜单
     let tier_row = |id: &'static str, t: AccountTierFilter| {
-        let cnt = ws.count_accounts_for(cur_status, cur_model, t);
+        let cnt = ws.count_accounts_for(cur_starred, cur_status, cur_model, t);
         render_menu_row(
             id,
             t.label(),
@@ -922,6 +1025,7 @@ fn render_account_filter_bar(
                 .items_center()
                 .gap(px(7.))
                 .child(preset_btn)
+                .child(starred_btn)
                 .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(palette.border))
                 .child(model_dropdown)
                 .child(status_dropdown)
@@ -944,6 +1048,7 @@ fn render_account_filter_bar(
                             })
                             .on_click(move |_, window, cx| {
                                 let _ = this_reset.update(cx, |w, cx| {
+                                    w.account_starred_only = false;
                                     w.account_status_filter = AccountStatusFilter::All;
                                     w.account_model_filter = AccountModelFilter::All;
                                     w.account_tier_filter = AccountTierFilter::All;
@@ -987,10 +1092,9 @@ fn render_account_card(
     let has_issue = acc.quota.as_ref().is_some_and(|q| q.has_ide_issue());
     let is_banned = acc.quota.as_ref().is_some_and(|q| q.is_banned());
     let is_auth_expired = acc.quota.as_ref().is_some_and(|q| q.is_auth_expired());
-    let is_validation = acc
-        .quota
-        .as_ref()
-        .is_some_and(|q| q.validation_required || q.short_issue_badge() == Some("需验证"));
+    let is_validation = acc.quota.as_ref().is_some_and(|q| q.is_validation_required());
+    let is_location = acc.quota.as_ref().is_some_and(|q| q.is_location_restricted());
+    let is_starred = acc.starred;
     let has_bound_browser = ws.has_bound_browser_dir(acc);
     let is_muted = acc.disabled || is_banned;
     let egress_enabled = ws.settings.proxy_egress_enabled;
@@ -1000,6 +1104,7 @@ fn render_account_card(
     let can_switch = can_refresh && !has_issue;
     let can_switch_ide = can_switch && !is_active;
     let ide_armed = ws.is_ide_switch_armed(&acc.id);
+    let ban_probe_armed = ws.ban_probe_confirm_account_id.as_deref() == Some(&acc.id);
     let is_refreshing = ws.refreshing_accounts.contains(&acc.id);
     let is_switching = ws.switching_account.as_deref() == Some(&acc.id);
 
@@ -1010,23 +1115,31 @@ fn render_account_card(
     let aid_detail = acc.id.clone();
     let aid_detail2 = acc.id.clone();
     let aid_refresh = acc.id.clone();
+    let aid_probe_ban = acc.id.clone();
     let aid_agy = acc.id.clone();
     let aid_classic = acc.id.clone();
     let aid_browser = acc.id.clone();
     let aid_verify = acc.id.clone();
+    let aid_region = acc.id.clone();
     let aid_appeal = acc.id.clone();
     let aid_reauth = acc.id.clone();
+    let aid_star = acc.id.clone();
+    let aid_export = acc.id.clone();
     let aid_toggle_disable = acc.id.clone();
     let currently_disabled = acc.disabled;
     let this_detail = this.clone();
     let this_detail2 = this.clone();
     let this_refresh = this.clone();
+    let this_probe_ban = this.clone();
     let this_agy = this.clone();
     let this_classic = this.clone();
     let this_browser = this.clone();
     let this_verify = this.clone();
+    let this_region = this.clone();
     let this_appeal = this.clone();
     let this_reauth = this.clone();
+    let this_star = this.clone();
+    let this_export = this.clone();
     let this_toggle_disable = this.clone();
 
     let mut card = v_flex()
@@ -1105,6 +1218,19 @@ fn render_account_card(
                     })
                     .child(badge_label),
             );
+            // 若同时命中地区受限与验证挑战，补标「需验证」避免遗漏
+            if badge_label == "地区受限" && q.is_validation_required() {
+                badges = badges.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(palette.warn_tint)
+                        .text_size(px(10.))
+                        .text_color(palette.status_warn)
+                        .child("需验证"),
+                );
+            }
         }
     }
     if let Some(qpos) = ws
@@ -1205,6 +1331,72 @@ fn render_account_card(
                     .when(!is_muted && cpa_groups.is_empty(), |el| {
                         el.child(quota_summary_badge(w_pct, h_pct, palette))
                     })
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("acc-export-{}", acc.id)))
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.card_solid_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.subtle_bg))
+                            .on_click(move |_, _, cx| {
+                                let a = aid_export.clone();
+                                let _ = this_export.update(cx, |w, cx| {
+                                    w.open_export_single_modal(a, cx);
+                                });
+                            })
+                            .child(lucide_icon(
+                                CatalogIcon::Download,
+                                11.5,
+                                palette.text_muted,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("acc-toggle-star-{}", acc.id)))
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if is_starred {
+                                palette.status_warn.opacity(0.55)
+                            } else {
+                                palette.border
+                            })
+                            .bg(if is_starred {
+                                palette.warn_tint
+                            } else {
+                                palette.card_solid_bg
+                            })
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(if is_starred {
+                                    palette.warn_tint
+                                } else {
+                                    palette.subtle_bg
+                                })
+                            })
+                            .on_click(move |_, _, cx| {
+                                let a = aid_star.clone();
+                                let _ = this_star.update(cx, |w, cx| {
+                                    w.toggle_account_starred(a, cx);
+                                });
+                            })
+                            .child(lucide_icon(
+                                CatalogIcon::Star,
+                                12.,
+                                if is_starred {
+                                    palette.status_warn
+                                } else {
+                                    palette.text_muted
+                                },
+                            )),
+                    )
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("acc-toggle-dis-{}", acc.id)))
@@ -1631,6 +1823,79 @@ fn render_account_card(
                         .child(lucide_icon(CatalogIcon::RefreshCw, 12., palette.text_secondary))
                         .child(if is_refreshing { "刷新中" } else { "刷额度" }),
                 )
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("acc-probe-ban-{}", acc.id)))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(if ban_probe_armed {
+                            palette.status_warn
+                        } else {
+                            palette.border
+                        })
+                        .bg(if ban_probe_armed {
+                            palette.warn_tint
+                        } else {
+                            palette.card_solid_bg
+                        })
+                        .cursor(if can_refresh && !is_refreshing {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::Arrow
+                        })
+                        .opacity(if can_refresh { 1.0 } else { 0.42 })
+                        .hover(|s| {
+                            s.bg(if ban_probe_armed {
+                                palette.warn_tint
+                            } else {
+                                palette.subtle_bg
+                            })
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(if ban_probe_armed {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if ban_probe_armed {
+                            palette.status_warn
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(move |_, _, cx| {
+                            if !can_refresh || is_refreshing {
+                                return;
+                            }
+                            let id_c = aid_probe_ban.clone();
+                            let _ = this_probe_ban.update(cx, |w, cx| {
+                                if w.ban_probe_confirm_account_id.as_deref() == Some(&id_c) {
+                                    w.ban_probe_confirm_account_id = None;
+                                    w.send_cmd(BackendCmd::ProbeSingleBan(id_c));
+                                } else {
+                                    w.ban_probe_confirm_account_id = Some(id_c);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(lucide_icon(
+                            CatalogIcon::ShieldAlert,
+                            12.,
+                            if ban_probe_armed {
+                                palette.status_warn
+                            } else {
+                                palette.text_secondary
+                            },
+                        ))
+                        .child(if ban_probe_armed {
+                            "确认验封?"
+                        } else {
+                            "验封"
+                        }),
+                )
                 .child(if is_auth_expired {
                     h_flex()
                         .id(SharedString::from(format!("acc-reauth-{}", acc.id)))
@@ -1675,6 +1940,35 @@ fn render_account_card(
                         })
                         .child(lucide_icon(CatalogIcon::Globe, 12., palette.primary_fg))
                         .child("过验证")
+                        .into_any_element()
+                } else if is_location && can_open_browser {
+                    h_flex()
+                        .id(SharedString::from(format!("acc-region-{}", acc.id)))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.status_warn.opacity(0.5))
+                        .bg(palette.warn_tint)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.warn_tint))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.status_warn)
+                        .on_click(move |_, _, cx| {
+                            let id_c = aid_region.clone();
+                            let _ = this_region.update(cx, |w, cx| {
+                                w.trigger_change_region_in_browser(id_c, cx);
+                            });
+                        })
+                        .child(lucide_icon(
+                            CatalogIcon::ExternalLink,
+                            12.,
+                            palette.status_warn,
+                        ))
+                        .child("去改区")
                         .into_any_element()
                 } else if is_banned && can_open_browser {
                     h_flex()
@@ -1894,7 +2188,7 @@ fn render_table_view(
             .child(div().w(px(260.)).child("账号 / 等级"))
             .child(div().w(px(150.)).child("配额 (W / 5H)"))
             .child(div().flex_1().child("绑定出口"))
-            .child(div().w(px(280.)).text_right().child("操作")),
+            .child(div().w(px(358.)).text_right().child("操作")),
     );
 
     for acc in accounts {
@@ -1907,10 +2201,9 @@ fn render_table_view(
         let has_issue = acc.quota.as_ref().is_some_and(|q| q.has_ide_issue());
         let is_banned = acc.quota.as_ref().is_some_and(|q| q.is_banned());
         let is_auth_expired = acc.quota.as_ref().is_some_and(|q| q.is_auth_expired());
-        let is_validation = acc
-            .quota
-            .as_ref()
-            .is_some_and(|q| q.validation_required || q.short_issue_badge() == Some("需验证"));
+        let is_validation = acc.quota.as_ref().is_some_and(|q| q.is_validation_required());
+        let is_location = acc.quota.as_ref().is_some_and(|q| q.is_location_restricted());
+        let tbl_starred = acc.starred;
         let has_bound_browser = ws.has_bound_browser_dir(acc);
         let egress_enabled = ws.settings.proxy_egress_enabled;
         let can_open_browser =
@@ -1920,25 +2213,34 @@ fn render_table_view(
         let (w_pct, h_pct) = extract_w_5h_summary(acc);
 
         let aid_ref = acc.id.clone();
+        let aid_probe_ban = acc.id.clone();
         let aid_agy = acc.id.clone();
         let aid_ide = acc.id.clone();
         let aid_det = acc.id.clone();
         let aid_br = acc.id.clone();
         let aid_ver = acc.id.clone();
+        let aid_reg = acc.id.clone();
         let aid_app = acc.id.clone();
         let aid_reauth_tbl = acc.id.clone();
+        let aid_star = acc.id.clone();
+        let aid_exp = acc.id.clone();
         let aid_dis = acc.id.clone();
         let tbl_disabled = acc.disabled;
         let tbl_ide_armed = ws.is_ide_switch_armed(&acc.id);
+        let tbl_ban_armed = ws.ban_probe_confirm_account_id.as_deref() == Some(&acc.id);
         let can_switch_ide = can_switch && !is_active;
         let this_ref = this.clone();
+        let this_probe_ban = this.clone();
         let this_agy = this.clone();
         let this_ide = this.clone();
         let this_det = this.clone();
         let this_br = this.clone();
         let this_ver = this.clone();
+        let this_reg = this.clone();
         let this_app = this.clone();
         let this_reauth_tbl = this.clone();
+        let this_star = this.clone();
+        let this_exp = this.clone();
         let this_dis = this.clone();
 
         let proxy_desc = if !egress_enabled {
@@ -1977,6 +2279,31 @@ fn render_table_view(
                         .items_center()
                         .gap(px(8.))
                         .min_w_0()
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("tbl-star-{}", acc.id)))
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .on_click(move |_, _, cx| {
+                                    let id = aid_star.clone();
+                                    let _ = this_star.update(cx, |w, cx| {
+                                        w.toggle_account_starred(id, cx);
+                                    });
+                                })
+                                .child(lucide_icon(
+                                    CatalogIcon::Star,
+                                    12.,
+                                    if tbl_starred {
+                                        palette.status_warn
+                                    } else {
+                                        palette.text_faint
+                                    },
+                                )),
+                        )
                         .child(account_avatar_masked(
                             &acc.email,
                             acc.tier_label(),
@@ -2049,10 +2376,34 @@ fn render_table_view(
                 )
                 .child(
                     h_flex()
-                        .w(px(280.))
+                        .w(px(358.))
                         .justify_end()
                         .items_center()
                         .gap(px(5.))
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("tbl-exp-{}", acc.id)))
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.card_solid_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .on_click(move |_, _, cx| {
+                                    let id = aid_exp.clone();
+                                    let _ = this_exp.update(cx, |w, cx| {
+                                        w.open_export_single_modal(id, cx);
+                                    });
+                                })
+                                .child(lucide_icon(
+                                    CatalogIcon::Download,
+                                    11.5,
+                                    palette.text_secondary,
+                                )),
+                        )
                         .child(
                             h_flex()
                                 .id(SharedString::from(format!("tbl-br-{}", acc.id)))
@@ -2122,6 +2473,52 @@ fn render_table_view(
                                 })
                                 .child("刷新"),
                         )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tbl-probe-ban-{}", acc.id)))
+                                .px(px(7.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if tbl_ban_armed {
+                                    palette.status_warn
+                                } else {
+                                    palette.border
+                                })
+                                .bg(if tbl_ban_armed {
+                                    palette.warn_tint
+                                } else {
+                                    palette.card_solid_bg
+                                })
+                                .cursor(if can_refresh {
+                                    CursorStyle::PointingHand
+                                } else {
+                                    CursorStyle::Arrow
+                                })
+                                .opacity(if can_refresh { 1.0 } else { 0.4 })
+                                .text_size(px(11.))
+                                .text_color(if tbl_ban_armed {
+                                    palette.status_warn
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .on_click(move |_, _, cx| {
+                                    if !can_refresh {
+                                        return;
+                                    }
+                                    let id = aid_probe_ban.clone();
+                                    let _ = this_probe_ban.update(cx, |w, cx| {
+                                        if w.ban_probe_confirm_account_id.as_deref() == Some(&id) {
+                                            w.ban_probe_confirm_account_id = None;
+                                            w.send_cmd(BackendCmd::ProbeSingleBan(id));
+                                        } else {
+                                            w.ban_probe_confirm_account_id = Some(id);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(if tbl_ban_armed { "确认?" } else { "验封" }),
+                        )
                         .child(if is_auth_expired {
                             div()
                                 .id(SharedString::from(format!("tbl-reauth-{}", acc.id)))
@@ -2159,6 +2556,26 @@ fn render_table_view(
                                     });
                                 })
                                 .child("过验证")
+                                .into_any_element()
+                        } else if is_location && can_open_browser {
+                            div()
+                                .id(SharedString::from(format!("tbl-reg-{}", acc.id)))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.status_warn.opacity(0.5))
+                                .bg(palette.warn_tint)
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(palette.status_warn)
+                                .on_click(move |_, _, cx| {
+                                    let id = aid_reg.clone();
+                                    let _ = this_reg.update(cx, |w, cx| {
+                                        w.trigger_change_region_in_browser(id, cx);
+                                    });
+                                })
+                                .child("去改区")
                                 .into_any_element()
                         } else if is_banned && can_open_browser {
                             div()

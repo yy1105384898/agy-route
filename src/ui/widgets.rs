@@ -1614,6 +1614,7 @@ mod tests {
             notes: String::new(),
             created_at: 0,
             last_used_at: None,
+            starred: false,
         }
     }
 

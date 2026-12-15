@@ -21,7 +21,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::core::models::{
-    AppSettings, DEFAULT_GEMINI_BRIDGE_APPROVAL_WAIT_SECS, DEFAULT_GEMINI_BRIDGE_PORT,
+    AppSettings, DEFAULT_GEMINI_BRIDGE_PORT, DEFAULT_GEMINI_BRIDGE_SSH_PORT,
+    DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT, GeminiBridgeTunnelMode,
 };
 
 const MAX_LOG_LINES: usize = 80;
@@ -45,6 +46,14 @@ pub struct GeminiBridgeSnapshot {
     pub addon_dir: Option<String>,
     pub cloudflared_available: bool,
     pub cloudflared_path: Option<String>,
+    #[serde(default)]
+    pub ssh_available: bool,
+    #[serde(default)]
+    pub ssh_path: Option<String>,
+    #[serde(default)]
+    pub ssh_tunnel_running: bool,
+    #[serde(default)]
+    pub active_mode: GeminiBridgeTunnelMode,
     pub state_dir: String,
     pub service_running: bool,
     pub managed_by_agy_route: bool,
@@ -56,6 +65,30 @@ pub struct GeminiBridgeSnapshot {
     pub workspaces: Vec<GeminiBridgeWorkspaceItem>,
     pub recent_logs: Vec<String>,
     pub last_error: Option<String>,
+}
+
+/// 公网 `/mcp` 端到端连通性自检报告（区分本机监听、TLS 证书与远端反代转发）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GeminiBridgeProbeReport {
+    pub local_port: u16,
+    pub local_port_ok: bool,
+    pub local_detail: String,
+    pub checked_url: String,
+    pub public_ok: bool,
+    pub public_status: Option<u16>,
+    pub public_latency_ms: Option<u64>,
+    pub public_detail: String,
+    pub summary: String,
+}
+
+/// 纯本地生成的 VPS 反代只读参考模板（绝不自动修改用户远程服务器）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReverseProxyTemplates {
+    pub host: String,
+    pub caddy: String,
+    pub nginx: String,
+    pub ssh_cmd: String,
+    pub frpc: String,
 }
 
 /// 解析 Gemini Bridge 官方本机状态目录（与 `gemini_bridge/settings.py:state_dir()` 严格一致）。
@@ -250,6 +283,395 @@ pub fn detect_cloudflared(agy_data_dir: &Path) -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 探测本机 OpenSSH 客户端可执行文件（用于自定义反代模式下可选的 `ssh -N -R` 反向转发）。
+pub fn detect_ssh_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            candidates.push(
+                PathBuf::from(sys_root)
+                    .join("System32")
+                    .join("OpenSSH")
+                    .join("ssh.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/usr/bin/ssh"));
+        candidates.push(PathBuf::from("/usr/local/bin/ssh"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/ssh"));
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 规范化并校验公网 HTTPS Origin（自动去除尾部 `/mcp` 与斜杠，拒绝非 HTTPS、空白或本机回环地址）。
+pub fn normalize_public_origin(raw: &str) -> Result<String> {
+    let mut trimmed = raw.trim().trim_end_matches('/').to_string();
+    if trimmed.is_empty() {
+        bail!("请先填写公网固定 HTTPS 域名（例如 https://mcp.example.com）");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("公网域名格式无效：不应包含空格或换行");
+    }
+    if let Some(stripped) = trimmed.strip_suffix("/mcp") {
+        trimmed = stripped.trim_end_matches('/').to_string();
+    }
+    if !trimmed.starts_with("https://") {
+        bail!("公网域名必须以 https:// 开头（Google 云端只接受有效 HTTPS 域名）");
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    if after_scheme.is_empty()
+        || after_scheme.contains('/')
+        || after_scheme.contains('?')
+        || after_scheme.contains('#')
+    {
+        bail!("请只填写协议与域名（如 https://mcp.example.com），不要附带多余路径或参数");
+    }
+    let host_part = after_scheme
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host_part.is_empty()
+        || !host_part.contains('.')
+        || host_part == "localhost"
+        || host_part == "127.0.0.1"
+        || host_part == "0.0.0.0"
+    {
+        bail!("请填写有效的公网域名（不能是 localhost 或本机回环地址）");
+    }
+    if host_part.parse::<std::net::Ipv4Addr>().is_ok() {
+        bail!("Google 云端不支持裸 IP，请填写已绑定有效 HTTPS 证书的域名（如 https://mcp.example.com）");
+    }
+    Ok(trimmed)
+}
+
+/// 校验 SSH 反向隧道目标主机名（拒绝 `-` 前缀以防 OpenSSH 参数注入）。
+pub fn validate_ssh_target(raw: &str) -> Result<String> {
+    let target = raw.trim();
+    if target.is_empty() {
+        bail!("请填写 SSH 目标（例如 ~/.ssh/config 别名或 user@your-vps）");
+    }
+    if target.starts_with('-') {
+        bail!("SSH 目标不能以 '-' 开头");
+    }
+    if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("SSH 目标不应包含空格或控制字符");
+    }
+    Ok(target.to_string())
+}
+
+/// 根据当前设置生成只读 VPS 反代参考配置（Caddy / Nginx / 手动 SSH 命令 / frpc）。
+pub fn build_reverse_proxy_templates(settings: &AppSettings) -> ReverseProxyTemplates {
+    let local_port = if (1024..=65535).contains(&settings.gemini_bridge_port) {
+        settings.gemini_bridge_port
+    } else {
+        DEFAULT_GEMINI_BRIDGE_PORT
+    };
+    let remote_port = if (1024..=65535).contains(&settings.gemini_bridge_ssh_remote_port) {
+        settings.gemini_bridge_ssh_remote_port
+    } else {
+        DEFAULT_GEMINI_BRIDGE_SSH_REMOTE_PORT
+    };
+    let ssh_port = if settings.gemini_bridge_ssh_port == 0 {
+        DEFAULT_GEMINI_BRIDGE_SSH_PORT
+    } else {
+        settings.gemini_bridge_ssh_port
+    };
+    let host = normalize_public_origin(&settings.gemini_bridge_custom_origin)
+        .ok()
+        .and_then(|o| o.strip_prefix("https://").map(str::to_string))
+        .unwrap_or_else(|| "mcp.example.com".to_string());
+    let ssh_target = settings.gemini_bridge_ssh_target.trim();
+    let ssh_target_display = if ssh_target.is_empty() {
+        "user@your-vps".to_string()
+    } else {
+        ssh_target.to_string()
+    };
+    let port_flag = if ssh_port == 22 {
+        String::new()
+    } else {
+        format!("-p {ssh_port} ")
+    };
+    let key_flag = {
+        let k = settings.gemini_bridge_ssh_identity_file.trim();
+        if k.is_empty() {
+            String::new()
+        } else {
+            format!("-i \"{k}\" ")
+        }
+    };
+
+    let caddy = format!(
+        "# VPS 上写入 /etc/caddy/Caddyfile（Caddy 自动签发 Let's Encrypt HTTPS 证书）\n\
+         {host} {{\n\
+         \treverse_proxy 127.0.0.1:{remote_port} {{\n\
+         \t\tflush_interval -1\n\
+         \t}}\n\
+         }}"
+    );
+
+    let nginx = format!(
+        "# VPS 上 Nginx 反代片段（需先用 certbot/acme.sh 为 {host} 签发有效 TLS 证书）\n\
+         server {{\n\
+         \tlisten 443 ssl http2;\n\
+         \tserver_name {host};\n\
+         \tssl_certificate     /etc/letsencrypt/live/{host}/fullchain.pem;\n\
+         \tssl_certificate_key /etc/letsencrypt/live/{host}/privkey.pem;\n\n\
+         \tlocation / {{\n\
+         \t\tproxy_pass http://127.0.0.1:{remote_port};\n\
+         \t\tproxy_http_version 1.1;\n\
+         \t\tproxy_buffering off;\n\
+         \t\tproxy_set_header Host $host;\n\
+         \t\tproxy_set_header X-Forwarded-Proto https;\n\
+         \t\tproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+         \t}}\n\
+         }}"
+    );
+
+    let ssh_cmd = format!(
+        "# 本机终端手动建立反向转发（仅绑定 VPS 127.0.0.1:{remote_port}，不暴露公网端口）\n\
+         ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 {port_flag}{key_flag}-R 127.0.0.1:{remote_port}:127.0.0.1:{local_port} {ssh_target_display}"
+    );
+
+    let frpc = format!(
+        "# 如已使用 frp，在 frpc.toml 新增一条 TCP 转发至 VPS 127.0.0.1:{remote_port}\n\
+         [[proxies]]\n\
+         name = \"gemini-bridge\"\n\
+         type = \"tcp\"\n\
+         localIP = \"127.0.0.1\"\n\
+         localPort = {local_port}\n\
+         remotePort = {remote_port}"
+    );
+
+    ReverseProxyTemplates {
+        host,
+        caddy,
+        nginx,
+        ssh_cmd,
+        frpc,
+    }
+}
+
+/// 端到端探测本机监听端口与公网 `/mcp`（TLS 证书 + 反代回源连通性）。
+pub async fn probe_bridge_endpoint(
+    settings: &AppSettings,
+    live_origin: Option<&str>,
+    proxy_url_opt: Option<&str>,
+) -> GeminiBridgeProbeReport {
+    let local_port = if (1024..=65535).contains(&settings.gemini_bridge_port) {
+        settings.gemini_bridge_port
+    } else {
+        DEFAULT_GEMINI_BRIDGE_PORT
+    };
+
+    let local_port_ok = tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::TcpStream::connect(("127.0.0.1", local_port)),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+    let local_detail = if local_port_ok {
+        format!("本机 127.0.0.1:{local_port} 已监听")
+    } else {
+        format!("本机 127.0.0.1:{local_port} 未监听（请先点击「启动服务」）")
+    };
+
+    let configured_origin = match settings.gemini_bridge_tunnel_mode {
+        GeminiBridgeTunnelMode::CustomReverseProxy => {
+            normalize_public_origin(&settings.gemini_bridge_custom_origin).ok()
+        }
+        GeminiBridgeTunnelMode::CloudflareNamed => {
+            normalize_public_origin(&settings.gemini_bridge_named_origin).ok()
+        }
+        GeminiBridgeTunnelMode::CloudflareQuick => None,
+    };
+    let origin_opt = live_origin
+        .and_then(|s| normalize_public_origin(s).ok())
+        .or(configured_origin);
+
+    let Some(origin) = origin_opt else {
+        let summary = if local_port_ok {
+            "本机端口在线，但尚未获取到公网 HTTPS 域名".to_string()
+        } else {
+            "服务尚未启动且未配置固定公网域名".to_string()
+        };
+        return GeminiBridgeProbeReport {
+            local_port,
+            local_port_ok,
+            local_detail,
+            checked_url: String::new(),
+            public_ok: false,
+            public_status: None,
+            public_latency_ms: None,
+            public_detail: "请先启动隧道或填写公网固定 HTTPS 域名后再检测".to_string(),
+            summary,
+        };
+    };
+
+    let well_known_url = format!("{origin}/.well-known/oauth-protected-resource");
+    let mcp_url = format!("{origin}/mcp");
+
+    let mut builder = reqwest::Client::builder()
+        .user_agent("agy-route-probe/1.2")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12));
+    if settings.gemini_bridge_use_proxy_for_tunnel
+        && let Some(raw_p) = proxy_url_opt.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let url = if raw_p.contains("://") {
+            raw_p.to_string()
+        } else {
+            format!("http://{raw_p}")
+        };
+        if let Ok(px) = reqwest::Proxy::all(&url) {
+            builder = builder.proxy(px);
+        }
+    }
+
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return GeminiBridgeProbeReport {
+                local_port,
+                local_port_ok,
+                local_detail,
+                checked_url: mcp_url,
+                public_ok: false,
+                public_status: None,
+                public_latency_ms: None,
+                public_detail: format!("创建 HTTPS 探测客户端失败: {e}"),
+                summary: "探测客户端初始化失败".to_string(),
+            };
+        }
+    };
+
+    let started = std::time::Instant::now();
+    match client.get(&well_known_url).send().await {
+        Ok(resp) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if status == 200
+                && (body.contains("resource") || body.contains("authorization_servers"))
+            {
+                return GeminiBridgeProbeReport {
+                    local_port,
+                    local_port_ok,
+                    local_detail,
+                    checked_url: mcp_url,
+                    public_ok: true,
+                    public_status: Some(status),
+                    public_latency_ms: Some(latency_ms),
+                    public_detail: format!(
+                        "HTTPS 证书有效，已收到 Gemini Bridge OAuth 元数据 ({latency_ms}ms)"
+                    ),
+                    summary: format!("端到端连通正常 ({latency_ms}ms)"),
+                };
+            }
+            if matches!(status, 502 | 503 | 504) {
+                return GeminiBridgeProbeReport {
+                    local_port,
+                    local_port_ok,
+                    local_detail,
+                    checked_url: mcp_url,
+                    public_ok: false,
+                    public_status: Some(status),
+                    public_latency_ms: Some(latency_ms),
+                    public_detail: format!(
+                        "域名 HTTPS 可达，但反代回源失败 (HTTP {status})：请检查 SSH 反向隧道 / frp 是否在线，且 VPS 反代端口与转发端口一致"
+                    ),
+                    summary: format!("反代回源失败 (HTTP {status})"),
+                };
+            }
+            let started2 = std::time::Instant::now();
+            match client.get(&mcp_url).send().await {
+                Ok(r2) => {
+                    let ms2 = started2.elapsed().as_millis() as u64;
+                    let s2 = r2.status().as_u16();
+                    let has_auth_hdr = r2.headers().contains_key("www-authenticate");
+                    let ok2 = matches!(s2, 200 | 401 | 405) && (has_auth_hdr || local_port_ok);
+                    let detail2 = if ok2 {
+                        format!("公网 /mcp 端点已响应 (HTTP {s2}, {ms2}ms)")
+                    } else if matches!(s2, 502 | 503 | 504) {
+                        format!("域名 HTTPS 可达，但反代无法连回本机 (HTTP {s2})")
+                    } else {
+                        format!(
+                            "公网返回 HTTP {s2}（未检测到 Gemini Bridge 特征，请核对反代路径与域名）"
+                        )
+                    };
+                    GeminiBridgeProbeReport {
+                        local_port,
+                        local_port_ok,
+                        local_detail,
+                        checked_url: mcp_url,
+                        public_ok: ok2,
+                        public_status: Some(s2),
+                        public_latency_ms: Some(ms2),
+                        public_detail: detail2,
+                        summary: if ok2 {
+                            format!("端到端连通正常 ({ms2}ms)")
+                        } else {
+                            format!("公网响应异常 (HTTP {s2})")
+                        },
+                    }
+                }
+                Err(e2) => GeminiBridgeProbeReport {
+                    local_port,
+                    local_port_ok,
+                    local_detail,
+                    checked_url: mcp_url,
+                    public_ok: false,
+                    public_status: Some(status),
+                    public_latency_ms: Some(latency_ms),
+                    public_detail: format!("探测 /mcp 失败: {e2}"),
+                    summary: "公网探测失败".to_string(),
+                },
+            }
+        }
+        Err(e) => {
+            let err_str = e.to_string();
+            let err_lower = err_str.to_ascii_lowercase();
+            let detail = if err_lower.contains("certificate")
+                || err_lower.contains("tls")
+                || err_lower.contains("ssl")
+                || err_lower.contains("handshake")
+            {
+                format!(
+                    "HTTPS 证书校验失败（Google 仅认正规 CA 证书，请检查 Caddy/Nginx 证书）: {err_str}"
+                )
+            } else if e.is_timeout() {
+                format!(
+                    "连接 {origin} 超时：请检查域名 DNS 解析、VPS 防火墙 443 端口或本机代理设置"
+                )
+            } else {
+                format!("无法连接 {origin}: {err_str}")
+            };
+            GeminiBridgeProbeReport {
+                local_port,
+                local_port_ok,
+                local_detail,
+                checked_url: mcp_url,
+                public_ok: false,
+                public_status: None,
+                public_latency_ms: None,
+                public_detail: detail,
+                summary: "公网域名不可达或证书异常".to_string(),
+            }
+        }
+    }
 }
 
 /// 为子进程构造包含 `~/.local/bin`、`<agy_data_dir>/bin`、`/opt/homebrew/bin` 的完整 `PATH`。
@@ -612,10 +1034,11 @@ pub async fn remove_bridge_workspace(agy_data_dir: &Path, project_id: &str) -> R
     Ok(format!("已移除受控项目: {pid}"))
 }
 
-/// 一键自动安装或修复缺失的 `cloudflared` + `Gemini-Bridge` 仓库/扩展构建/Native Host 注册。
+/// 一键自动安装或修复缺失的 `Gemini-Bridge` 仓库/扩展构建/Native Host 注册（按需补齐 `cloudflared`）。
 pub async fn install_or_repair_components(
     agy_data_dir: &Path,
     proxy_url_opt: Option<&str>,
+    need_cloudflared: bool,
 ) -> Result<String> {
     std::fs::create_dir_all(agy_data_dir)?;
     let bin_dir = dirs::home_dir()
@@ -623,8 +1046,8 @@ pub async fn install_or_repair_components(
         .unwrap_or_else(|| agy_data_dir.join("bin"));
     std::fs::create_dir_all(&bin_dir)?;
 
-    // 1. 若缺少 cloudflared，从官方 GitHub Releases latest/download 直链免 sudo 下载安装
-    if detect_cloudflared(agy_data_dir).is_none() {
+    // 1. 仅在 Cloudflare 模式下按需安装 cloudflared（自定义反代模式零依赖）
+    if need_cloudflared && detect_cloudflared(agy_data_dir).is_none() {
         install_cloudflared_binary(&bin_dir, proxy_url_opt).await?;
     }
 
@@ -773,9 +1196,15 @@ pub async fn install_or_repair_components(
         let _ = add_bridge_workspace(agy_data_dir, &sandbox, Some("gemini-bridge-sandbox"), true).await;
     }
 
-    Ok("Gemini Bridge 服务、Firefox 隔离扩展、Native Host 与 cloudflared 已全部就绪！".to_string())
+    Ok(if need_cloudflared {
+        "Gemini Bridge 服务、Firefox 隔离扩展、Native Host 与 cloudflared 已全部就绪！".to_string()
+    } else {
+        "Gemini Bridge 服务、Firefox 隔离扩展与 Native Host 已就绪（自定义反代模式无需 cloudflared）！"
+            .to_string()
+    })
 }
 
+#[allow(unused_variables)]
 async fn install_cloudflared_binary(dest_dir: &Path, proxy_url_opt: Option<&str>) -> Result<PathBuf> {
     let mut builder = reqwest::Client::builder()
         .user_agent("agy-route/1.1")
@@ -866,13 +1295,15 @@ async fn install_cloudflared_binary(dest_dir: &Path, proxy_url_opt: Option<&str>
 
 struct SupervisorInner {
     child: Option<Child>,
+    ssh_child: Option<Child>,
+    active_mode: GeminiBridgeTunnelMode,
     active_port: Option<u16>,
     public_origin: Option<String>,
     logs: VecDeque<String>,
     last_error: Option<String>,
 }
 
-/// 由 `agy-route` 守护线程持有的 `gemini-bridge tunnel` 异步子进程托管器。
+/// 由 `agy-route` 守护线程持有的 `gemini-bridge`（Cloudflare 隧道 / 自定义反代本地服务 + 可选本机 SSH 反向转发）托管器。
 #[derive(Clone)]
 pub struct GeminiBridgeSupervisor {
     inner: Arc<Mutex<SupervisorInner>>,
@@ -889,6 +1320,8 @@ impl GeminiBridgeSupervisor {
         Self {
             inner: Arc::new(Mutex::new(SupervisorInner {
                 child: None,
+                ssh_child: None,
+                active_mode: GeminiBridgeTunnelMode::CloudflareQuick,
                 active_port: None,
                 public_origin: None,
                 logs: VecDeque::with_capacity(MAX_LOG_LINES),
@@ -907,7 +1340,10 @@ impl GeminiBridgeSupervisor {
         inner.logs.push_back(line);
     }
 
-    /// 启动（或重启）受管 `gemini-bridge tunnel` 服务，等待本地服务或公网 HTTPS Origin 就绪。
+    /// 启动（或重启）受管 Gemini Bridge 服务：
+    /// - `CloudflareQuick`：`gemini-bridge tunnel`（随机 `*.trycloudflare.com`）
+    /// - `CloudflareNamed`：`gemini-bridge tunnel --origin ... --tunnel-token ...`
+    /// - `CustomReverseProxy`：`gemini-bridge serve --origin ...`（零 `cloudflared` 依赖）+ 可选纯客户端 `ssh -N -R` 转发
     pub async fn start(
         &self,
         agy_data_dir: &Path,
@@ -919,28 +1355,76 @@ impl GeminiBridgeSupervisor {
         let cli = detect_gemini_bridge_cli().ok_or_else(|| {
             anyhow!("未检测到 gemini-bridge 本机服务，请先点击「一键安装 / 修复组件」")
         })?;
-        if detect_cloudflared(agy_data_dir).is_none() {
-            bail!("未检测到 cloudflared 隧道客户端，请先点击「一键安装 / 修复组件」");
-        }
 
+        let mode = settings.gemini_bridge_tunnel_mode;
         let port = if (1024..=65535).contains(&settings.gemini_bridge_port) {
             settings.gemini_bridge_port
         } else {
             DEFAULT_GEMINI_BRIDGE_PORT
         };
-        let wait_secs = settings
-            .gemini_bridge_approval_wait_secs
-            .min(45)
-            .max(0);
-        let named_origin = settings
-            .gemini_bridge_named_origin
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let named_token = settings.gemini_bridge_tunnel_token.trim().to_string();
-        let use_named = !named_origin.is_empty() && !named_token.is_empty();
-        if use_named && !named_origin.starts_with("https://") {
-            bail!("固定域名 Origin 必须以 https:// 开头（不含末尾路径）");
+        let wait_secs = settings.gemini_bridge_approval_wait_secs.min(45);
+
+        let mut fixed_origin: Option<String> = None;
+        let mut named_token = String::new();
+        let mut ssh_cfg: Option<(PathBuf, String, u16, u16, Option<PathBuf>)> = None;
+
+        match mode {
+            GeminiBridgeTunnelMode::CloudflareQuick => {
+                if detect_cloudflared(agy_data_dir).is_none() {
+                    bail!("未检测到 cloudflared 隧道客户端，请先点击「一键安装 / 修复组件」");
+                }
+            }
+            GeminiBridgeTunnelMode::CloudflareNamed => {
+                if detect_cloudflared(agy_data_dir).is_none() {
+                    bail!("未检测到 cloudflared 隧道客户端，请先点击「一键安装 / 修复组件」");
+                }
+                let origin = normalize_public_origin(&settings.gemini_bridge_named_origin)?;
+                let tok = settings.gemini_bridge_tunnel_token.trim().to_string();
+                if tok.is_empty() {
+                    bail!("CF 固定域名模式需要填写 Cloudflare Tunnel Token");
+                }
+                fixed_origin = Some(origin);
+                named_token = tok;
+            }
+            GeminiBridgeTunnelMode::CustomReverseProxy => {
+                let origin = normalize_public_origin(&settings.gemini_bridge_custom_origin)?;
+                fixed_origin = Some(origin);
+                if settings.gemini_bridge_ssh_tunnel_enabled {
+                    let ssh_bin = detect_ssh_binary().ok_or_else(|| {
+                        anyhow!("未检测到本机 OpenSSH 客户端 (ssh)，请安装 OpenSSH 或关闭本机 SSH 隧道托管改用外部转发")
+                    })?;
+                    let target = validate_ssh_target(&settings.gemini_bridge_ssh_target)?;
+                    let ssh_port = if settings.gemini_bridge_ssh_port == 0 {
+                        DEFAULT_GEMINI_BRIDGE_SSH_PORT
+                    } else {
+                        settings.gemini_bridge_ssh_port
+                    };
+                    let remote_port = if (1024..=65535).contains(&settings.gemini_bridge_ssh_remote_port) {
+                        settings.gemini_bridge_ssh_remote_port
+                    } else {
+                        bail!("VPS 远端回环端口需在 1024~65535 范围内");
+                    };
+                    let key_opt = {
+                        let raw_k = settings.gemini_bridge_ssh_identity_file.trim();
+                        if raw_k.is_empty() {
+                            None
+                        } else {
+                            let p = if let Some(rest) = raw_k.strip_prefix("~/") {
+                                dirs::home_dir()
+                                    .unwrap_or_else(|| PathBuf::from("."))
+                                    .join(rest)
+                            } else {
+                                PathBuf::from(raw_k)
+                            };
+                            if !p.is_file() {
+                                bail!("指定的 SSH 私钥文件不存在: {}", p.display());
+                            }
+                            Some(p)
+                        }
+                    };
+                    ssh_cfg = Some((ssh_bin, target, ssh_port, remote_port, key_opt));
+                }
+            }
         }
 
         let mut cmd = Command::new(&cli);
@@ -950,21 +1434,40 @@ impl GeminiBridgeSupervisor {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         cmd.env("PATH", build_enriched_path(agy_data_dir))
-            .env("PYTHONUNBUFFERED", "1")
-            .arg("tunnel")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--approval-wait")
-            .arg(wait_secs.to_string());
+            .env("PYTHONUNBUFFERED", "1");
 
-        if use_named {
-            cmd.arg("--origin")
-                .arg(&named_origin)
-                .arg("--tunnel-token")
-                .arg(&named_token);
+        match mode {
+            GeminiBridgeTunnelMode::CloudflareQuick => {
+                cmd.arg("tunnel")
+                    .arg("--port")
+                    .arg(port.to_string())
+                    .arg("--approval-wait")
+                    .arg(wait_secs.to_string());
+            }
+            GeminiBridgeTunnelMode::CloudflareNamed => {
+                cmd.arg("tunnel")
+                    .arg("--port")
+                    .arg(port.to_string())
+                    .arg("--approval-wait")
+                    .arg(wait_secs.to_string())
+                    .arg("--origin")
+                    .arg(fixed_origin.as_deref().unwrap_or_default())
+                    .arg("--tunnel-token")
+                    .arg(&named_token);
+            }
+            GeminiBridgeTunnelMode::CustomReverseProxy => {
+                cmd.arg("serve")
+                    .arg("--port")
+                    .arg(port.to_string())
+                    .arg("--approval-wait")
+                    .arg(wait_secs.to_string())
+                    .arg("--origin")
+                    .arg(fixed_origin.as_deref().unwrap_or_default());
+            }
         }
 
-        if settings.gemini_bridge_use_proxy_for_tunnel
+        if mode.requires_cloudflared()
+            && settings.gemini_bridge_use_proxy_for_tunnel
             && let Some(raw_p) = tunnel_proxy_addr.map(str::trim).filter(|s| !s.is_empty())
         {
             let proxy_http = if raw_p.contains("://") {
@@ -977,7 +1480,6 @@ impl GeminiBridgeSupervisor {
                 .env("NO_PROXY", "127.0.0.1,localhost,::1")
                 .env("no_proxy", "127.0.0.1,localhost,::1");
         } else {
-            // 显式清理可能继承自宿主终端的损坏代理环境变量，保障 cloudflared 直连干净
             for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
                 cmd.env_remove(k);
             }
@@ -987,9 +1489,13 @@ impl GeminiBridgeSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("启动 {} tunnel 失败", cli.display()))?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "启动 {} {} 失败",
+                cli.display(),
+                if mode.requires_cloudflared() { "tunnel" } else { "serve" }
+            )
+        })?;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -998,34 +1504,39 @@ impl GeminiBridgeSupervisor {
             let mut guard = self.inner.lock().await;
             guard.logs.clear();
             guard.last_error = None;
+            guard.active_mode = mode;
             guard.active_port = Some(port);
-            guard.public_origin = if use_named {
-                Some(named_origin.clone())
-            } else {
-                None
-            };
-            Self::push_log(
-                &mut guard,
-                format!(
-                    "[agy-route] 正在启动 Gemini Bridge 隧道 (127.0.0.1:{port}, 审批等待 {}s)...",
-                    if wait_secs == 0 {
-                        DEFAULT_GEMINI_BRIDGE_APPROVAL_WAIT_SECS
-                    } else {
-                        wait_secs
-                    }
+            guard.public_origin = fixed_origin.clone();
+            let start_banner = match mode {
+                GeminiBridgeTunnelMode::CloudflareQuick => format!(
+                    "[agy-route] 正在启动 Cloudflare 临时隧道 (127.0.0.1:{port}, 审批等待 {wait_secs}s)..."
                 ),
-            );
+                GeminiBridgeTunnelMode::CloudflareNamed => format!(
+                    "[agy-route] 正在启动 Cloudflare 固定域名隧道 ({} -> 127.0.0.1:{port}, 审批等待 {wait_secs}s)...",
+                    fixed_origin.as_deref().unwrap_or("-")
+                ),
+                GeminiBridgeTunnelMode::CustomReverseProxy => format!(
+                    "[agy-route] 正在启动自定义反代本地服务 (127.0.0.1:{port}, Origin={}, 审批等待 {wait_secs}s)...",
+                    fixed_origin.as_deref().unwrap_or("-")
+                ),
+            };
+            Self::push_log(&mut guard, start_banner);
             guard.child = Some(child);
         }
 
         if let Some(out) = stdout {
             let inner_clone = self.inner.clone();
             let tok_clone = named_token.clone();
+            let parse_quick = mode == GeminiBridgeTunnelMode::CloudflareQuick;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let clean = redact_sensitive_log(&line, &tok_clone);
-                    let found_origin = extract_quick_tunnel_origin(&clean);
+                    let found_origin = if parse_quick {
+                        extract_quick_tunnel_origin(&clean)
+                    } else {
+                        None
+                    };
                     let mut g = inner_clone.lock().await;
                     if let Some(orig) = found_origin {
                         g.public_origin = Some(orig);
@@ -1038,11 +1549,16 @@ impl GeminiBridgeSupervisor {
         if let Some(err) = stderr {
             let inner_clone = self.inner.clone();
             let tok_clone = named_token;
+            let parse_quick = mode == GeminiBridgeTunnelMode::CloudflareQuick;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let clean = redact_sensitive_log(&line, &tok_clone);
-                    let found_origin = extract_quick_tunnel_origin(&clean);
+                    let found_origin = if parse_quick {
+                        extract_quick_tunnel_origin(&clean)
+                    } else {
+                        None
+                    };
                     let mut g = inner_clone.lock().await;
                     if let Some(orig) = found_origin {
                         g.public_origin = Some(orig);
@@ -1057,7 +1573,167 @@ impl GeminiBridgeSupervisor {
             });
         }
 
-        // 等待最多 25 秒让 cloudflared 拿到公网 HTTPS URL 并完成本地 uvicorn 监听
+        if mode == GeminiBridgeTunnelMode::CustomReverseProxy {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut local_ready = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                {
+                    let mut g = self.inner.lock().await;
+                    if let Some(ref mut ch) = g.child
+                        && let Ok(Some(status)) = ch.try_wait()
+                    {
+                        let err_tail = g
+                            .last_error
+                            .clone()
+                            .or_else(|| g.logs.back().cloned())
+                            .unwrap_or_else(|| format!("进程提前退出 ({status})"));
+                        g.child = None;
+                        g.active_port = None;
+                        g.public_origin = None;
+                        g.last_error = Some(err_tail.clone());
+                        bail!("Gemini Bridge 本地服务启动失败: {err_tail}");
+                    }
+                }
+                if tokio::time::timeout(
+                    Duration::from_millis(200),
+                    tokio::net::TcpStream::connect(("127.0.0.1", port)),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok())
+                {
+                    local_ready = true;
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+
+            if let Some((ssh_bin, target, ssh_port, remote_port, key_opt)) = ssh_cfg {
+                let mut scmd = Command::new(&ssh_bin);
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    scmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                scmd.args([
+                    "-N",
+                    "-T",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ServerAliveInterval=30",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "-o",
+                    "ConnectTimeout=10",
+                ])
+                .arg("-p")
+                .arg(ssh_port.to_string());
+                if let Some(key_path) = key_opt {
+                    scmd.arg("-i").arg(key_path);
+                }
+                scmd.arg("-R")
+                    .arg(format!("127.0.0.1:{remote_port}:127.0.0.1:{port}"))
+                    .arg("--")
+                    .arg(&target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                let mut ssh_child = match scmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.stop().await;
+                        bail!("启动本机 SSH 反向隧道失败: {e}");
+                    }
+                };
+                let s_out = ssh_child.stdout.take();
+                let s_err = ssh_child.stderr.take();
+                {
+                    let mut g = self.inner.lock().await;
+                    Self::push_log(
+                        &mut g,
+                        format!(
+                            "[ssh] 正在建立纯客户端反向转发 {target}:{ssh_port} (VPS 127.0.0.1:{remote_port} -> 本机 127.0.0.1:{port})..."
+                        ),
+                    );
+                    g.ssh_child = Some(ssh_child);
+                }
+                if let Some(out) = s_out {
+                    let inner_clone = self.inner.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(out).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let clean = line.trim_end();
+                            if !clean.is_empty() {
+                                let mut g = inner_clone.lock().await;
+                                Self::push_log(&mut g, format!("[ssh] {clean}"));
+                            }
+                        }
+                    });
+                }
+                if let Some(err) = s_err {
+                    let inner_clone = self.inner.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(err).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let clean = line.trim_end();
+                            if !clean.is_empty() {
+                                let mut g = inner_clone.lock().await;
+                                g.last_error = Some(format!("[ssh] {clean}"));
+                                Self::push_log(&mut g, format!("[ssh] {clean}"));
+                            }
+                        }
+                    });
+                }
+
+                let ssh_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+                while tokio::time::Instant::now() < ssh_deadline {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let exited = {
+                        let mut g = self.inner.lock().await;
+                        if let Some(ref mut sc) = g.ssh_child
+                            && let Ok(Some(st)) = sc.try_wait()
+                        {
+                            let detail = g
+                                .last_error
+                                .clone()
+                                .or_else(|| g.logs.back().cloned())
+                                .unwrap_or_else(|| format!("SSH 退出 ({st})"));
+                            g.ssh_child = None;
+                            Some(detail)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(detail) = exited {
+                        self.stop().await;
+                        bail!(
+                            "本机 SSH 反向隧道连接失败（请确认已配置免密公钥且远端端口 127.0.0.1:{remote_port} 未被占用）: {detail}"
+                        );
+                    }
+                }
+                let mcp = format!("{}/mcp", fixed_origin.as_deref().unwrap_or(""));
+                return Ok(format!(
+                    "本地 MCP 服务 (:{} {}) 与 SSH 反向转发已就绪，公网地址: {mcp}",
+                    port,
+                    if local_ready { "已监听" } else { "启动中" }
+                ));
+            }
+
+            let mcp = format!("{}/mcp", fixed_origin.as_deref().unwrap_or(""));
+            return Ok(if local_ready {
+                format!("本地 MCP 服务已就绪 (127.0.0.1:{port})，请通过自建反代访问: {mcp}")
+            } else {
+                format!("本地 MCP 服务正在后台启动 (127.0.0.1:{port})，固定地址: {mcp}")
+            });
+        }
+
+        // CloudflareQuick / CloudflareNamed：等待最多 25 秒让本地监听与公网 Origin 就绪
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         loop {
             tokio::time::sleep(Duration::from_millis(350)).await;
@@ -1077,25 +1753,43 @@ impl GeminiBridgeSupervisor {
                 bail!("Gemini Bridge 隧道启动失败: {err_tail}");
             }
             if let Some(ref origin) = g.public_origin {
-                let mcp = format!("{origin}/mcp");
-                return Ok(format!("Gemini Bridge 隧道已就绪: {mcp}"));
+                let ready = if mode == GeminiBridgeTunnelMode::CloudflareNamed {
+                    tokio::time::timeout(
+                        Duration::from_millis(180),
+                        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                } else {
+                    true
+                };
+                if ready {
+                    let mcp = format!("{origin}/mcp");
+                    return Ok(format!("Gemini Bridge 隧道已就绪: {mcp}"));
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(format!(
-                    "Gemini Bridge 已在后台启动 (127.0.0.1:{port})，正在等待 Cloudflare 分配隧道域名…"
+                    "Gemini Bridge 已在后台启动 (127.0.0.1:{port})，正在等待隧道连接就绪…"
                 ));
             }
         }
     }
 
-    /// 优雅停止受管的 `gemini-bridge tunnel` 子进程（同步清理其派生的 `cloudflared` 子进程）。
+    /// 优雅停止受管服务（同步停止可能运行的本机 SSH 反向转发进程）。
     pub async fn stop(&self) {
-        let child_opt = {
+        let (child_opt, ssh_opt) = {
             let mut g = self.inner.lock().await;
             g.active_port = None;
             g.public_origin = None;
-            g.child.take()
+            (g.child.take(), g.ssh_child.take())
         };
+        if let Some(mut ssh_ch) = ssh_opt {
+            let _ = ssh_ch.kill().await;
+            let _ = ssh_ch.wait().await;
+            let mut g = self.inner.lock().await;
+            Self::push_log(&mut g, "[ssh] 本机 SSH 反向转发已停止".into());
+        }
         if let Some(mut child) = child_opt {
             #[cfg(unix)]
             if let Some(pid) = child.id() {
@@ -1107,14 +1801,14 @@ impl GeminiBridgeSupervisor {
                     .is_ok()
                 {
                     let mut g = self.inner.lock().await;
-                    Self::push_log(&mut g, "[agy-route] Gemini Bridge 隧道已停止".into());
+                    Self::push_log(&mut g, "[agy-route] Gemini Bridge 服务已停止".into());
                     return;
                 }
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
             let mut g = self.inner.lock().await;
-            Self::push_log(&mut g, "[agy-route] Gemini Bridge 隧道已停止".into());
+            Self::push_log(&mut g, "[agy-route] Gemini Bridge 服务已停止".into());
         }
     }
 
@@ -1125,14 +1819,23 @@ impl GeminiBridgeSupervisor {
         let mf_path = expected_native_manifest_path();
         let addon = detect_firefox_addon_dir(agy_data_dir);
         let cf = detect_cloudflared(agy_data_dir);
+        let ssh_bin = detect_ssh_binary();
 
-        let (managed_alive, mut active_port, mut public_origin, recent_logs, last_error) = {
+        let (
+            managed_alive,
+            ssh_alive,
+            active_mode,
+            mut active_port,
+            mut public_origin,
+            recent_logs,
+            last_error,
+        ) = {
             let mut g = self.inner.lock().await;
             let mut alive = false;
             if let Some(ref mut ch) = g.child {
                 match ch.try_wait() {
                     Ok(Some(code)) => {
-                        let msg = format!("[agy-route] 隧道进程已退出 ({code})");
+                        let msg = format!("[agy-route] 服务进程已退出 ({code})");
                         Self::push_log(&mut g, msg);
                         g.child = None;
                         g.active_port = None;
@@ -1144,8 +1847,24 @@ impl GeminiBridgeSupervisor {
                     }
                 }
             }
+            let mut s_alive = false;
+            if let Some(ref mut sc) = g.ssh_child {
+                match sc.try_wait() {
+                    Ok(Some(code)) => {
+                        let msg = format!("[ssh] 本机 SSH 反向转发已退出 ({code})");
+                        Self::push_log(&mut g, msg);
+                        g.ssh_child = None;
+                    }
+                    Ok(None) => s_alive = true,
+                    Err(_) => {
+                        g.ssh_child = None;
+                    }
+                }
+            }
             (
                 alive,
+                s_alive,
+                g.active_mode,
                 g.active_port,
                 g.public_origin.clone(),
                 g.logs.iter().cloned().collect::<Vec<_>>(),
@@ -1225,6 +1944,10 @@ impl GeminiBridgeSupervisor {
             addon_dir: addon.map(|p| p.display().to_string()),
             cloudflared_available: cf.is_some(),
             cloudflared_path: cf.map(|p| p.display().to_string()),
+            ssh_available: ssh_bin.is_some(),
+            ssh_path: ssh_bin.map(|p| p.display().to_string()),
+            ssh_tunnel_running: ssh_alive,
+            active_mode,
             state_dir: state_dir.display().to_string(),
             service_running,
             managed_by_agy_route: managed_alive,
@@ -1298,5 +2021,52 @@ mod tests {
         let redacted = redact_sensitive_log(&line, tok);
         assert!(!redacted.contains(tok));
         assert!(redacted.contains("[REDACTED_TUNNEL_TOKEN]"));
+    }
+
+    #[test]
+    fn normalize_public_origin_handles_mcp_suffix_and_rejects_invalid_hosts() {
+        assert_eq!(
+            normalize_public_origin("https://mcp.example.com/mcp/").unwrap(),
+            "https://mcp.example.com"
+        );
+        assert_eq!(
+            normalize_public_origin("  https://bridge.my-domain.org/  ").unwrap(),
+            "https://bridge.my-domain.org"
+        );
+        assert!(normalize_public_origin("http://mcp.example.com").is_err());
+        assert!(normalize_public_origin("https://localhost:47645").is_err());
+        assert!(normalize_public_origin("https://127.0.0.1").is_err());
+        assert!(normalize_public_origin("https://1.2.3.4").is_err());
+        assert!(normalize_public_origin("https://mcp.example.com/extra/path").is_err());
+    }
+
+    #[test]
+    fn validate_ssh_target_blocks_option_injection() {
+        assert_eq!(
+            validate_ssh_target("user@vps.example.com").unwrap(),
+            "user@vps.example.com"
+        );
+        assert_eq!(validate_ssh_target("my-vps-alias").unwrap(), "my-vps-alias");
+        assert!(validate_ssh_target("-oProxyCommand=calc").is_err());
+        assert!(validate_ssh_target("user@host extra").is_err());
+        assert!(validate_ssh_target("   ").is_err());
+    }
+
+    #[test]
+    fn reverse_proxy_templates_reflect_custom_settings() {
+        let mut s = AppSettings::default();
+        s.gemini_bridge_port = 47645;
+        s.gemini_bridge_custom_origin = "https://mcp.demo.dev/mcp".to_string();
+        s.gemini_bridge_ssh_target = "deploy@demo.dev".to_string();
+        s.gemini_bridge_ssh_port = 2222;
+        s.gemini_bridge_ssh_remote_port = 18888;
+        let tpl = build_reverse_proxy_templates(&s);
+        assert_eq!(tpl.host, "mcp.demo.dev");
+        assert!(tpl.caddy.contains("mcp.demo.dev"));
+        assert!(tpl.caddy.contains("reverse_proxy 127.0.0.1:18888"));
+        assert!(tpl.nginx.contains("proxy_pass http://127.0.0.1:18888"));
+        assert!(tpl.ssh_cmd.contains("-p 2222"));
+        assert!(tpl.ssh_cmd.contains("-R 127.0.0.1:18888:127.0.0.1:47645 deploy@demo.dev"));
+        assert!(tpl.frpc.contains("remotePort = 18888"));
     }
 }

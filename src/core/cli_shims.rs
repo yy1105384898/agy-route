@@ -893,6 +893,7 @@ mod tests {
             last_used_at: None,
             notes: String::new(),
             cli_alias: alias.into(),
+            starred: false,
         }
     }
 

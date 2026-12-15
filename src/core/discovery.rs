@@ -660,7 +660,7 @@ pub fn pick_executable_dialog(title: &str, filter_label: &str, pattern: &str) ->
     }
 }
 
-/// 弹出系统原生文件保存对话框（Windows 原生 `GetSaveFileNameW` / macOS 原生 Finder `choose file name`）。
+/// 弹出系统原生「另存为」文件保存对话框，返回用户确认的目标路径（取消则返回 `None`）。
 pub fn save_file_dialog(
     title: &str,
     default_name: &str,
@@ -677,10 +677,10 @@ pub fn save_file_dialog(
         let _ = (filter_label, pattern, default_ext);
         let script = r#"
             set promptText to system attribute "AGY_DIALOG_PROMPT"
-            set defName to system attribute "AGY_DIALOG_DEFAULT_NAME"
+            set defaultName to system attribute "AGY_DIALOG_DEFAULT_NAME"
             try
-                set pickedFile to choose file name with prompt promptText default name defName
-                return POSIX path of pickedFile
+                set targetFile to choose file name with prompt promptText default name defaultName
+                return POSIX path of targetFile
             on error
                 return ""
             end try
@@ -1204,10 +1204,14 @@ mod win_dialog {
         filter_w.push(0);
 
         let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let def_ext_w: Vec<u16> = default_ext.encode_utf16().chain(std::iter::once(0)).collect();
+        let def_ext_w: Vec<u16> = default_ext
+            .trim_start_matches('.')
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let mut file_buf = vec![0u16; 1024];
-        for (idx, u) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
-            file_buf[idx] = u;
+        for (i, ch) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+            file_buf[i] = ch;
         }
 
         let mut ofn = OpenFileNameW {
@@ -1224,10 +1228,10 @@ mod win_dialog {
             n_max_file_title: 0,
             lpstr_initial_dir: std::ptr::null(),
             lpstr_title: title_w.as_ptr(),
-            flags: OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
             n_file_offset: 0,
             n_file_extension: 0,
-            lpstr_def_ext: if default_ext.is_empty() {
+            lpstr_def_ext: if default_ext.trim().is_empty() {
                 std::ptr::null()
             } else {
                 def_ext_w.as_ptr()

@@ -631,6 +631,7 @@ globalThis.__agyToZhTw=toZhTw;
 globalThis.__agyDashboard={{modelIdentity,timestampToMs,resolveWeeklyQuotaWindow,dateRange,summarizeRequests,subscriptionIdentity,cacheObservation,distributionModels,summarizeDevices,distributionDevices,projectIdentity,summarizeProjects,distributionProjects,annotateCacheAnomalies,isBufferedTailFlush,resolveRequestSpeed,robustPeakTps}};
 globalThis.__agyAccounts={{resolveCurrentAccount,quotaGroupMeta,resolveModelQuotaGroup,accountBucketStatus,summarizeAccountQuota,formatRelativeTime,formatResetCountdown,formatCompactCountdown,accountInitials,selectAutoSwitchCandidate}};}})();
 {bindings}
+delete globalThis.__agyCompatibilityError;
 globalThis.__agyNativeBootPending=true;
 (function boot(){{if(!document.head||!document.body||!globalThis.ReactDOM?.createRoot||!globalThis.createFileRoute){{setTimeout(boot,100);return;}}const finish=resolved=>{{globalThis.__agyNativeBindings=resolved.bindings;globalThis.__agyNativeBindingNames=resolved.names;delete globalThis.__agyCompatibilityError;try{{delete globalThis.__agyScopeExports;}}catch{{}}(function({{{aliases}}}){{
 {scripts}

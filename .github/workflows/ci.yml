@@ -1,4 +1,4 @@
-name: CI (Windows & macOS)
+name: CI (Windows, macOS & Linux Headless)
 
 on:
   push:
@@ -26,3 +26,19 @@ jobs:
 
       - name: Run full test suite
         run: cargo test --locked
+
+  test-linux-headless:
+    name: Test (Linux Headless CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run headless test suite
+        run: cargo test --locked --no-default-features --lib --bins --test acp_e2e --test bridge_e2e

@@ -4,7 +4,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -15,38 +18,315 @@ use crate::core::models::{BridgeMode, ProxyNode};
 const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamScheme {
     Socks5,
     Http,
 }
 
-#[derive(Clone, Debug)]
+impl UpstreamScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Socks5 => "SOCKS5",
+            Self::Http => "HTTP",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUpstream {
     pub scheme: UpstreamScheme,
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub remark: Option<String>,
 }
 
-/// 解析上游代理 URL，支持 `socks5://`、`socks5h://`、`http://` 以及 `host:port:user:pass` 简写。
+impl ParsedUpstream {
+    pub fn is_ipv6(&self) -> bool {
+        self.host.parse::<Ipv6Addr>().is_ok()
+    }
+
+    /// 规范化为无备注的标准上游代理 URL（IPv6 自动加方括号，鉴权特殊字符自动百分号编码）。
+    pub fn to_canonical_url(&self) -> String {
+        let host_part = if self.host.contains(':')
+            && !(self.host.starts_with('[') && self.host.ends_with(']'))
+        {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let auth_part = match (
+            self.username.as_deref().filter(|s| !s.is_empty()),
+            self.password.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(u), Some(p)) => format!("{}@{}:", format!("{}:{}", percent_encode_userinfo(u), percent_encode_userinfo(p)), "")
+                .trim_end_matches(':')
+                .to_string(),
+            (Some(u), None) => format!("{}@", percent_encode_userinfo(u)),
+            _ => String::new(),
+        };
+        format!("{}://{}{}:{}", self.scheme.as_str(), auth_part, host_part, self.port)
+    }
+}
+
+fn percent_encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn try_decode_base64_utf8(raw: &str) -> Option<String> {
+    let clean = raw.trim();
+    if clean.len() < 4 {
+        return None;
+    }
+    let decoded = STANDARD
+        .decode(clean)
+        .or_else(|_| STANDARD_NO_PAD.decode(clean))
+        .or_else(|_| URL_SAFE.decode(clean))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(clean))
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    if text
+        .chars()
+        .all(|c| !c.is_control() && c != '\u{FFFD}')
+    {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// 解析多行或键值描述形式的代理文本（如面板复制的「主机/IP、端口、用户名、密码」）。
+fn try_parse_kv_proxy(raw: &str) -> Option<ParsedUpstream> {
+    if !raw.contains('\n') && !raw.contains("端口") && !raw.to_ascii_lowercase().contains("port") {
+        return None;
+    }
+    let mut scheme = UpstreamScheme::Socks5;
+    let mut host: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut username: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut remark: Option<String> = None;
+
+    for line in raw.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let sep_idx = l
+            .find('：')
+            .map(|i| (i, '：'.len_utf8()))
+            .or_else(|| l.find(':').map(|i| (i, 1)))
+            .or_else(|| l.find('=').map(|i| (i, 1)));
+        let Some((idx, sep_len)) = sep_idx else {
+            continue;
+        };
+        let key = l[..idx].trim().to_ascii_lowercase();
+        let val = l[idx + sep_len..].trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.contains("协议") || key.contains("类型") || key == "scheme" || key == "protocol" || key == "type" {
+            let vl = val.to_ascii_lowercase();
+            if vl.contains("http") {
+                scheme = UpstreamScheme::Http;
+            } else if vl.contains("socks") {
+                scheme = UpstreamScheme::Socks5;
+            }
+        } else if key.contains("主机") || key.contains("地址") || key == "ip" || key.contains("host") || key.contains("server") {
+            let clean = val.trim_start_matches('[').trim_end_matches(']');
+            if let Some((h, p)) = split_host_port_loose(clean) {
+                host = Some(h);
+                if port.is_none() {
+                    port = Some(p);
+                }
+            } else {
+                host = Some(clean.to_string());
+            }
+        } else if key.contains("端口") || key.contains("port") {
+            if let Ok(p) = val.parse::<u16>() {
+                port = Some(p);
+            }
+        } else if key.contains("用户") || key.contains("账号") || key.contains("user") || key == "account" {
+            username = Some(val.to_string());
+        } else if key.contains("密码") || key.contains("口令") || key.contains("pass") || key == "pwd" {
+            password = Some(val.to_string());
+        } else if key.contains("备注") || key.contains("名称") || key == "name" || key == "remark" {
+            remark = Some(val.to_string());
+        }
+    }
+
+    Some(ParsedUpstream {
+        scheme,
+        host: host?,
+        port: port?,
+        username,
+        password,
+        remark,
+    })
+}
+
+fn split_host_port_loose(s: &str) -> Option<(String, u16)> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix('[') {
+        let (h, after) = rest.split_once("]:")?;
+        let p = after.parse::<u16>().ok()?;
+        return Some((h.to_string(), p));
+    }
+    if t.matches(':').count() == 1 {
+        let (h, p_str) = t.split_once(':')?;
+        let p = p_str.parse::<u16>().ok()?;
+        if !h.is_empty() {
+            return Some((h.to_string(), p));
+        }
+    }
+    None
+}
+
+/// 智能解析常见代理格式：
+/// - v2ray / Shadowrocket Base64：`socks://base64(user:pass)@host:port#remark`、`socks://base64(user:pass)@[ipv6]:port#remark`
+/// - 标准 URL：`socks5://`、`socks5h://`、`socks://`、`http://`、`https://`（支持 `#remark` 与 `[IPv6]`）
+/// - 无协议简写：`user:pass@host:port`、`host:port:user:pass`、`[ipv6]:port:user:pass`、`host:port`
+/// - 空格/Tab/竖线分隔：`host port user pass`、`host|port|user|pass`
+/// - 多行键值对：`IP: ... / 端口: ... / 用户名: ... / 密码: ...`
 pub fn parse_upstream_url(raw: &str) -> Result<ParsedUpstream> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         bail!("上游代理地址为空");
     }
 
-    // 兼容 `host:port:user:pass` 四段格式（仅当无 scheme 且含 3 个冒号且非 IPv6 时）
-    let normalized = if !trimmed.contains("://") {
-        let parts: Vec<&str> = trimmed.split(':').collect();
-        if parts.len() == 4 && parts[1].parse::<u16>().is_ok() {
-            format!("socks5://{}:{}@{}:{}", parts[2], parts[3], parts[0], parts[1])
+    // 0. 优先识别多行键值对面板文本
+    if let Some(kv) = try_parse_kv_proxy(trimmed) {
+        return Ok(kv);
+    }
+
+    // 多行输入但非键值对时取第一条非空行
+    let single_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(trimmed);
+
+    // 1. 兼容 v2ray 整段 Base64：`socks://base64(user:pass@host:port)#remark`
+    let mut working = single_line.to_string();
+    let mut extracted_remark: Option<String> = None;
+
+    // 仅在包含 `://` 或 `@` 时，将最后一个位于主机段之后的 `#` 识别为备注（避免误切四段明文密码中的 `#`）
+    if working.contains("://") || working.contains('@') {
+        let after_at = working.rfind('@').map(|i| i + 1).unwrap_or(0);
+        if let Some(rel_hash) = working[after_at..].find('#') {
+            let hash_idx = after_at + rel_hash;
+            let rem = percent_decode(working[hash_idx + 1..].trim());
+            if !rem.trim().is_empty() {
+                extracted_remark = Some(rem.trim().to_string());
+            }
+            working = working[..hash_idx].trim().to_string();
+        }
+    }
+
+    // 若协议头后整个主体无 `@` 且无 `:`（纯 Base64 整段编码），尝试解码
+    if let Some((sch, body)) = working.split_once("://") {
+        let sch_lower = sch.to_ascii_lowercase();
+        if matches!(sch_lower.as_str(), "socks" | "socks5" | "socks5h" | "http" | "https")
+            && !body.contains('@')
+            && !body.contains(':')
+        {
+            if let Some(decoded) = try_decode_base64_utf8(body.trim_end_matches('/')) {
+                if decoded.contains(':') {
+                    working = format!("{sch_lower}://{decoded}");
+                }
+            }
+        }
+    }
+
+    // 2. 无协议头时的各种常见简写归一化
+    let normalized = if !working.contains("://") {
+        // 2a. `[ipv6]:port:user:pass`
+        if let Some(rest) = working.strip_prefix('[') {
+            if let Some((v6_host, tail)) = rest.split_once("]:") {
+                let tail_parts: Vec<&str> = tail.splitn(3, ':').collect();
+                if tail_parts.len() == 3 && tail_parts[0].parse::<u16>().is_ok() {
+                    format!(
+                        "socks5://{}:{}@[{}]:{}",
+                        percent_encode_userinfo(tail_parts[1]),
+                        percent_encode_userinfo(tail_parts[2]),
+                        v6_host,
+                        tail_parts[0]
+                    )
+                } else {
+                    format!("socks5://{working}")
+                }
+            } else {
+                format!("socks5://{working}")
+            }
         } else {
-            format!("socks5://{trimmed}")
+            // 2b. 空格 / Tab / 竖线分隔的 `host port [user pass]`
+            let tokens: Vec<&str> = if working.contains('|') && !working.contains('@') {
+                working.split('|').map(str::trim).filter(|s| !s.is_empty()).collect()
+            } else if working.contains(char::is_whitespace) && !working.contains('@') {
+                working.split_whitespace().collect()
+            } else {
+                Vec::new()
+            };
+            if tokens.len() == 4 && tokens[1].parse::<u16>().is_ok() {
+                let h = if tokens[0].contains(':') && !tokens[0].starts_with('[') {
+                    format!("[{}]", tokens[0])
+                } else {
+                    tokens[0].to_string()
+                };
+                format!(
+                    "socks5://{}:{}@{}:{}",
+                    percent_encode_userinfo(tokens[2]),
+                    percent_encode_userinfo(tokens[3]),
+                    h,
+                    tokens[1]
+                )
+            } else if tokens.len() == 2 && tokens[1].parse::<u16>().is_ok() {
+                let h = if tokens[0].contains(':') && !tokens[0].starts_with('[') {
+                    format!("[{}]", tokens[0])
+                } else {
+                    tokens[0].to_string()
+                };
+                format!("socks5://{h}:{}", tokens[1])
+            } else {
+                // 2c. `host:port:user:pass` 四段冒号格式（密码内可含冒号，用 splitn(4, ':')）
+                let parts: Vec<&str> = working.splitn(4, ':').collect();
+                if !working.contains('@')
+                    && parts.len() == 4
+                    && !parts[0].is_empty()
+                    && parts[1].parse::<u16>().is_ok()
+                {
+                    format!(
+                        "socks5://{}:{}@{}:{}",
+                        percent_encode_userinfo(parts[2]),
+                        percent_encode_userinfo(parts[3]),
+                        parts[0],
+                        parts[1]
+                    )
+                } else {
+                    format!("socks5://{working}")
+                }
+            }
         }
     } else {
-        trimmed.to_string()
+        working
     };
 
     let url = Url::parse(&normalized).with_context(|| format!("无法解析上游代理 URL: {raw}"))?;
@@ -67,12 +347,32 @@ pub fn parse_upstream_url(raw: &str) -> Result<ParsedUpstream> {
         .port()
         .ok_or_else(|| anyhow!("上游代理缺少端口号: {raw}"))?;
 
-    let username = if url.username().is_empty() {
+    let mut username = if url.username().is_empty() {
         None
     } else {
         Some(percent_decode(url.username()))
     };
-    let password = url.password().map(percent_decode);
+    let mut password = url.password().map(percent_decode);
+
+    // 3. v2ray / Shadowrocket 格式自动解码：`socks://base64(user:pass)@host:port`
+    if password.is_none() {
+        if let Some(ref u) = username {
+            if let Some(decoded) = try_decode_base64_utf8(u) {
+                if let Some((du, dp)) = decoded.split_once(':') {
+                    if !du.is_empty() {
+                        username = Some(du.to_string());
+                        password = Some(dp.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let remark = extracted_remark.or_else(|| {
+        url.fragment()
+            .map(|f| percent_decode(f).trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
 
     Ok(ParsedUpstream {
         scheme,
@@ -80,6 +380,7 @@ pub fn parse_upstream_url(raw: &str) -> Result<ParsedUpstream> {
         port,
         username,
         password,
+        remark,
     })
 }
 
@@ -609,5 +910,43 @@ mod tests {
         assert_eq!(p3.port, 8751);
         assert_eq!(p3.username.as_deref(), Some("testuser"));
         assert_eq!(p3.password.as_deref(), Some("testpass123"));
+
+        // v2ray Base64 + IPv6 + #remark 格式
+        let p4 = parse_upstream_url(
+            "socks://ZGVtb191c2VyOnBhc3MxMjM=@[2001:db8:4:1::1]:1080#demo-sg-v6",
+        )
+        .unwrap();
+        assert_eq!(p4.scheme, UpstreamScheme::Socks5);
+        assert_eq!(p4.host, "2001:db8:4:1::1");
+        assert_eq!(p4.port, 1080);
+        assert_eq!(p4.username.as_deref(), Some("demo_user"));
+        assert_eq!(p4.password.as_deref(), Some("pass123"));
+        assert_eq!(p4.remark.as_deref(), Some("demo-sg-v6"));
+        assert!(p4.is_ipv6());
+        assert_eq!(
+            p4.to_canonical_url(),
+            "socks5://demo_user:pass123@[2001:db8:4:1::1]:1080"
+        );
+
+        // [IPv6]:port:user:pass 格式
+        let p5 = parse_upstream_url("[2001:db8::9]:12325:alice:p@ss:word").unwrap();
+        assert_eq!(p5.host, "2001:db8::9");
+        assert_eq!(p5.port, 12325);
+        assert_eq!(p5.username.as_deref(), Some("alice"));
+        assert_eq!(p5.password.as_deref(), Some("p@ss:word"));
+        let roundtrip = parse_upstream_url(&p5.to_canonical_url()).unwrap();
+        assert_eq!(roundtrip.password.as_deref(), Some("p@ss:word"));
+
+        // 多行键值对面板文本
+        let p6 = parse_upstream_url(
+            "协议: HTTP\n主机: 198.51.100.20\n端口: 8080\n用户名: u1\n密码: p1\n备注: jp-home",
+        )
+        .unwrap();
+        assert_eq!(p6.scheme, UpstreamScheme::Http);
+        assert_eq!(p6.host, "198.51.100.20");
+        assert_eq!(p6.port, 8080);
+        assert_eq!(p6.username.as_deref(), Some("u1"));
+        assert_eq!(p6.password.as_deref(), Some("p1"));
+        assert_eq!(p6.remark.as_deref(), Some("jp-home"));
     }
 }

@@ -228,6 +228,16 @@ agy-route-cli ide doctor              # 运行完整环境自检诊断
 agy-route-cli ide next --dry-run      # 预览下一个接力顺位账号
 agy-route-cli ide shortcut install    # 安装/修复桌面「Antigravity 启动器」快捷方式
 agy-route-cli autostart on            # 开启开机静默自启
+
+# 跨平台加密同步包（Windows / macOS / Linux）
+agy-route-cli bundle export ./sync.agybundle --passphrase <口令>
+agy-route-cli bundle inspect ./sync.agybundle
+agy-route-cli bundle import ./sync.agybundle --passphrase <口令>
+
+# Linux 无头守护与 256-bit 密钥鉴权 Web 控制台（首次启动自动生成 256-bit 密钥，支持记住可信设备）
+agy-route-cli daemon --web 0.0.0.0:18922
+agy-route-cli daemon reset-web-key --revoke-devices   # 轮换密钥并踢出全部已信任设备
+agy-route-cli daemon print-systemd --web
 ```
 
 </details>
@@ -243,6 +253,9 @@ cargo test
 
 # 2. 编译 Release 产物（桌面端 agy-route + 命令行 agy-route-cli）
 cargo build --release
+
+# 2b. Linux 无头模式（零 GUI/X11/OpenSSL 依赖，含 2ACP 与内置 Web 控制台）
+cargo build --release --no-default-features --bin agy-route-cli
 
 # 3a. macOS 一键打包 agy-route.app + .dmg 安装镜像 + portable.zip
 ./scripts/package-macos.sh
@@ -278,8 +291,8 @@ A：`agy-route` 关闭窗口默认最小化到系统托盘以持续守护 `:1892
 **Q：多个账号绑定到同一个代理节点会怎样？**  
 A：系统允许共用，但建议为高频主力号分配独立出口。当某节点绑定达到 `≥ 3` 个账号时，`代理桥` 页面会自动标出橙/红色拥挤预警，方便你一键展开并改绑。
 
-**Q：如何迁移到新电脑或移动便携版目录？**  
-A：直接移动便携版程序目录后双击运行 `agy-route.exe`，启动自愈会自动更新快捷方式、自启项与 CLI 路径。注意：由于数据库中的凭据采用 Windows DPAPI 绑定本机用户加密，跨电脑迁移时建议在新电脑重新导入节点与登录账号。
+**Q：如何迁移到新电脑、Linux 服务器或移动便携版目录？**  
+A：同机移动便携版程序目录后直接双击 `agy-route.exe`，启动自愈会自动修正快捷方式、自启项与 CLI 路径。跨电脑或跨系统迁移时，推荐使用跨平台加密同步包 `agy-route-cli bundle export ./sync.agybundle`（PBKDF2 60 万轮 + AES-256-GCM 端到端加密），到目标设备执行 `agy-route-cli bundle import ./sync.agybundle` 即可一键迁入代理、账号凭据与接力顺位（跨系统导入会自动适配目标端前置跳板设置）。
 
 ---
 
@@ -292,7 +305,13 @@ A：直接移动便携版程序目录后双击运行 `agy-route.exe`，启动自
   - **Antigravity 2.39.0+ 前端注入适配**：纯 Rust CDP Scope Bridge 适配新版闭包打包架构；
   - **深度防关联与防串流加固**：`reqwest` 启用 HTTP/2 + `gzip`/`brotli`、移除切号默认静态 `"hi"` 推理探针、切号冷切自动清理 Electron 追踪态（保留 `User/` 配置与扩展）、注入 `--host-resolver-rules` 与 `NODE_USE_ENV_PROXY=1`、补全 Google 全地区 ccTLD 分流护栏与模式切换断连、切号前无凭据 Google API TLS 预检、单实例与运行中防热切护栏、Camoufox 跨国家换绑自动同步时区/语言；
   - **效率与隐私体验升级**：全新居中 5 栏导航、可组合按模型筛选（`高配可用` 一键过滤）与防同 IP `智能编排`、一键账号隐私脱敏（`Ctrl/Cmd+Shift+M`）、内置 Gemini Web Bridge（[使用手册](./docs/web-bridge-manual.md)），以及 **Cockpit Tools / Antigravity Tools** 双端一键导入。
-- [ ] **持续演进**：更多路由诊断视图、额度统计报表与社区共建特性。
+- [x] **v1.1.1 — Linux 无头版 + 跨端加密同步 + 日常治理与兼容性修复**：
+  - **Linux Headless 守护与内置安全 Web 控制台**：`--no-default-features` 零图形依赖构建（`x86_64` / `arm64`）、Linux 原生 AES-256-GCM 存储、`daemon --web` 嵌入式响应式控制台（256-bit 高熵访问密钥零明文存盘、受信任设备持久化绑定与远程踢出、密钥在线轮换、反代源 IP 识别与指数退避防爆破、同源 CSRF/CSP 护栏、公网禁免密护栏、ACP 配置与 Remote SSH 片段）；
+  - **跨端加密同步包（`.agybundle`）**：PBKDF2 60 万轮 + AES-256-GCM 跨平台迁移代理、凭据、设备指纹与顺位队列（支持桌面端「设置 → 跨端同步」图形导出/导入、Web 控制台与 CLI），跨系统导入自动重映射本地跳板；
+  - **Gemini Web Bridge 自定义反代模式**：支持自建 VPS 公网 HTTPS 域名接入（免装 `cloudflared`，支持客户端侧可选 SSH `-R` 反向转发、端到端 `/mcp` 连通探测与只读 Caddy/Nginx/frpc 模板）；
+  - **账号与代理治理升级**：账号卡片一键导出凭据（[#4](https://github.com/weidu12123/agy-route/issues/4)）、账号卡片/列表一键深度验封、账号收藏与地区受限一键改区、TOS 解封复检验活、代理有效负载分离 + 批量解绑异常号、代理粘贴智能识别；
+  - **兼容性与稳定性修复**：适配 Antigravity `2.41.1+` 前端注入组件改名（`CompactTooltip` 三级回退匹配）并修复热重试死锁问题。
+- [ ] **持续演进**：Linux 桌面端原生系统集成（Keyring / 文件对话框 / 托盘）实测完善、更多路由诊断视图与社区共建特性。
 
 ---
 

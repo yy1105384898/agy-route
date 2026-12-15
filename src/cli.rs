@@ -25,7 +25,7 @@ use crate::core::exporter::{
 use crate::core::fingerprint::restore_baseline;
 use crate::core::gemini_bridge::{
     GeminiBridgeSupervisor, add_bridge_workspace, approve_pairing_code, detect_firefox_addon_dir,
-    install_or_repair_components, remove_bridge_workspace,
+    install_or_repair_components, probe_bridge_endpoint, remove_bridge_workspace,
 };
 use crate::core::mihomo::{detect_mihomo_executable, read_mihomo_version};
 use crate::core::ide_ui::{dispose_page_overlay_surfaces, probe_and_inject_once_cli};
@@ -146,6 +146,8 @@ async fn dispatch_cli(sub: &str, rest: &[String]) -> Result<i32> {
         "browser" => cmd_browser(rest).await,
         "bridge" | "gemini-bridge" => cmd_gemini_bridge(rest).await,
         "mihomo" => cmd_mihomo(rest).await,
+        "bundle" => cmd_bundle(rest),
+        "daemon" => cmd_daemon(rest).await,
         "proxy" => cmd_proxy(rest).await,
         "import" => cmd_import(rest),
         "export" => cmd_export(rest),
@@ -242,11 +244,24 @@ fn print_help() {
             &[
                 ("bridge status [--json]", "查看四大隔离组件、隧道端点与受控项目目录状态"),
                 ("bridge open <序号|邮箱>", "经账号专属出口拉起预装 Bridge 扩展的隔离 Camoufox"),
-                ("bridge tunnel", "前台启动受管 Gemini Bridge 服务与 Cloudflare 隧道"),
+                ("bridge tunnel | serve", "前台启动受管 Gemini Bridge 服务（支持 CF 临时 / CF 固定 / 自定义反代）"),
+                ("bridge probe [--json]", "端到端检测本机端口、公网 HTTPS 证书与反代回源连通性"),
                 ("bridge approve <配对码>", "批准隔离浏览器中弹出的 Gemini MCP 配对码"),
                 ("bridge add-project <目录> [--default]", "登记允许 Gemini Bridge 受控访问的本地项目目录"),
                 ("bridge remove-project <项目ID>", "移除已登记的本地项目目录"),
-                ("bridge install", "一键自动安装或修复 Gemini Bridge / 扩展 / cloudflared"),
+                ("bridge install [--with-cloudflared]", "一键自动安装或修复 Gemini Bridge 与扩展"),
+            ],
+        ),
+        (
+            "三端同步与无头 Linux 守护",
+            &[
+                ("bundle export <out.agybundle> [--passphrase <口令>] [--with-browser-profiles]", "导出跨平台 AES-256-GCM 加密同步包（含代理/账号/顺位队列）"),
+                ("bundle import <in.agybundle> [--passphrase <口令>] [--merge|--replace] [--sync-hop]", "解密并导入同步包（自动以本机原生加密重新落盘）"),
+                ("bundle inspect <in.agybundle> [--json]", "免密查看同步包来源平台、账号/代理数与浏览器态信息"),
+                ("daemon [--web [地址]] [--web-key <密钥>] [--web-no-auth] [--no-refresh]", "无头后台守护：拉起 :109XX 隔离代理池与 256-bit 密钥鉴权 Web 控制台（支持记住可信设备）"),
+                ("daemon reset-web-key [--revoke-devices]", "轮换生成新的 256-bit Web 访问密钥（可选同时踢出全部已信任设备）"),
+                ("daemon revoke-web-devices", "立即吊销所有已记住的浏览器受信任设备"),
+                ("daemon print-systemd [--user] [--web]", "输出可用于 Linux VPS 的 systemd 托管服务配置模板"),
             ],
         ),
         (
@@ -2704,6 +2719,7 @@ async fn cmd_oauth_exchange(rest: &[String]) -> Result<i32> {
             last_used_at: None,
             notes: String::new(),
             cli_alias: String::new(),
+            starred: false,
         };
         store.upsert_account(&rec)?;
         if let Some(ref pid) = bound_pid {
@@ -3475,18 +3491,44 @@ async fn cmd_gemini_bridge(args: &[String]) -> Result<i32> {
                 },
             );
             theme.print_kv(
-                "Cloudflared",
+                "接入模式",
                 16,
-                &if snap.cloudflared_available {
-                    format!(
-                        "{} {}",
-                        theme.ok_badge("已就绪"),
-                        theme.dim(&format!("({})", snap.cloudflared_path.as_deref().unwrap_or("-")))
-                    )
-                } else {
-                    theme.warn_badge("未安装（可执行 `agy-route-cli bridge install`）")
-                },
+                &theme.cyan(settings.gemini_bridge_tunnel_mode.short_label()),
             );
+            if settings.gemini_bridge_tunnel_mode.requires_cloudflared() {
+                theme.print_kv(
+                    "Cloudflared",
+                    16,
+                    &if snap.cloudflared_available {
+                        format!(
+                            "{} {}",
+                            theme.ok_badge("已就绪"),
+                            theme.dim(&format!("({})", snap.cloudflared_path.as_deref().unwrap_or("-")))
+                        )
+                    } else {
+                        theme.warn_badge("未安装（可执行 `agy-route-cli bridge install`）")
+                    },
+                );
+            } else {
+                theme.print_kv(
+                    "反代通道",
+                    16,
+                    &if settings.gemini_bridge_ssh_tunnel_enabled {
+                        if snap.ssh_available {
+                            format!(
+                                "{} {} ({})",
+                                theme.ok_badge("本机 SSH 转发"),
+                                if snap.ssh_tunnel_running { "运行中" } else { "待启动" },
+                                settings.gemini_bridge_ssh_target
+                            )
+                        } else {
+                            theme.warn_badge("未检测到本机 ssh 可执行文件")
+                        }
+                    } else {
+                        theme.ok_badge("外部自管反代（无需 cloudflared）")
+                    },
+                );
+            }
             theme.print_kv(
                 "在线隧道状态",
                 16,
@@ -3524,10 +3566,50 @@ async fn cmd_gemini_bridge(args: &[String]) -> Result<i32> {
         "install" => {
             let hop = settings.default_local_hop.trim();
             let proxy_opt = if hop.is_empty() { None } else { Some(hop) };
-            let msg = install_or_repair_components(store.data_dir(), proxy_opt).await?;
+            let need_cf = has_flag(args, "--with-cloudflared")
+                || settings.gemini_bridge_tunnel_mode.requires_cloudflared();
+            let msg = install_or_repair_components(store.data_dir(), proxy_opt, need_cf).await?;
             notify_gui_reload(&store);
             println!("{msg}");
             Ok(0)
+        }
+        "probe" => {
+            let json_mode = has_flag(args, "--json");
+            let sup = GeminiBridgeSupervisor::new();
+            let snap = sup.snapshot(store.data_dir()).await;
+            let hop = settings.default_local_hop.trim();
+            let proxy_opt = if hop.is_empty() { None } else { Some(hop) };
+            let report =
+                probe_bridge_endpoint(&settings, snap.public_origin.as_deref(), proxy_opt).await;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let theme = Theme::stdout();
+                theme.print_header("Gemini Bridge 端到端连通性自检", None);
+                theme.print_kv(
+                    "本机端口",
+                    14,
+                    &if report.local_port_ok {
+                        format!("{} {}", theme.ok_badge("在线"), report.local_detail)
+                    } else {
+                        format!("{} {}", theme.warn_badge("离线"), report.local_detail)
+                    },
+                );
+                if !report.checked_url.is_empty() {
+                    theme.print_kv("探测地址", 14, &theme.cyan(&report.checked_url));
+                }
+                theme.print_kv(
+                    "公网回源",
+                    14,
+                    &if report.public_ok {
+                        format!("{} {}", theme.ok_badge("通过"), report.public_detail)
+                    } else {
+                        format!("{} {}", theme.warn_badge("异常"), report.public_detail)
+                    },
+                );
+                println!();
+            }
+            Ok(if report.local_port_ok && report.public_ok { 0 } else { 1 })
         }
         "approve" => {
             let code = args
@@ -3643,20 +3725,20 @@ async fn cmd_gemini_bridge(args: &[String]) -> Result<i32> {
             );
             Ok(0)
         }
-        "tunnel" => {
+        "tunnel" | "serve" => {
             let sup = GeminiBridgeSupervisor::new();
             let hop = settings.default_local_hop.trim();
             let proxy_opt = if hop.is_empty() { None } else { Some(hop) };
             let msg = sup.start(store.data_dir(), &settings, proxy_opt).await?;
             println!("{msg}");
-            println!("按 Ctrl+C 停止受管隧道服务…");
+            println!("按 Ctrl+C 停止受管服务…");
             let _ = tokio::signal::ctrl_c().await;
             sup.stop().await;
-            println!("已优雅停止 Gemini Bridge 隧道服务。");
+            println!("已优雅停止 Gemini Bridge 服务。");
             Ok(0)
         }
         other => bail!(
-            "未知 bridge 子命令: {other}（支持 status / open / tunnel / approve / add-project / remove-project / install）"
+            "未知 bridge 子命令: {other}（支持 status / open / tunnel / serve / probe / approve / add-project / remove-project / install）"
         ),
     }
 }
@@ -3763,4 +3845,524 @@ async fn cmd_mihomo(rest: &[String]) -> Result<i32> {
         }
         other => bail!("未知 mihomo 子命令: {other}（目前支持 status [--json]）"),
     }
+}
+
+fn read_bundle_passphrase(flag_value: Option<String>, confirm: bool) -> Result<String> {
+    if let Some(p) = flag_value {
+        return Ok(p);
+    }
+    if let Ok(env_p) = std::env::var("AGY_BUNDLE_PASSPHRASE")
+        && !env_p.is_empty()
+    {
+        return Ok(env_p);
+    }
+    use std::io::Write as _;
+    eprint!("请输入同步包加密口令（至少 4 位，或通过环境变量 AGY_BUNDLE_PASSPHRASE 传入）: ");
+    let _ = std::io::stderr().flush();
+    let mut first = String::new();
+    std::io::stdin().read_line(&mut first)?;
+    let pass = first.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if confirm {
+        eprint!("请再次输入口令确认: ");
+        let _ = std::io::stderr().flush();
+        let mut second = String::new();
+        std::io::stdin().read_line(&mut second)?;
+        let pass2 = second.trim_end_matches(&['\r', '\n'][..]);
+        if pass != pass2 {
+            bail!("两次输入的口令不一致");
+        }
+    }
+    Ok(pass)
+}
+
+fn cmd_bundle(args: &[String]) -> Result<i32> {
+    use crate::core::bundle::{
+        BundleExportOptions, BundleImportMode, BundleImportOptions, export_bundle, import_bundle,
+        inspect_bundle,
+    };
+
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    match sub {
+        "export" => {
+            let mut out_path: Option<String> = None;
+            let mut passphrase: Option<String> = None;
+            let mut with_browser_profiles = false;
+            let mut json_mode = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--passphrase" | "-p" => {
+                        i += 1;
+                        passphrase = args.get(i).cloned();
+                    }
+                    "--with-browser-profiles" | "--with-profiles" => {
+                        with_browser_profiles = true;
+                    }
+                    "--json" => json_mode = true,
+                    other if !other.starts_with('-') && out_path.is_none() => {
+                        out_path = Some(other.to_string());
+                    }
+                    other => bail!("未知参数: {other}"),
+                }
+                i += 1;
+            }
+            let out_str = out_path.ok_or_else(|| {
+                anyhow!("用法: agy-route-cli bundle export <输出文件.agybundle> [--passphrase <口令>] [--with-browser-profiles]")
+            })?;
+            let pass = read_bundle_passphrase(passphrase, true)?;
+            let store = Store::open_default()?;
+            let summary = export_bundle(
+                &store,
+                std::path::Path::new(&out_str),
+                &pass,
+                &BundleExportOptions {
+                    with_browser_profiles,
+                    ..Default::default()
+                },
+            )?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                let theme = Theme::stdout();
+                println!(
+                    "{}",
+                    theme.ok_line(&format!(
+                        "已导出加密同步包: {} ({}) · 代理 {} 个 · 账号 {} 个 · 浏览器态 {} 份",
+                        summary.output_path,
+                        crate::cli_style::format_bytes(summary.file_size_bytes),
+                        summary.proxy_count,
+                        summary.account_count,
+                        summary.browser_profile_count
+                    ))
+                );
+            }
+            Ok(0)
+        }
+        "import" => {
+            let mut in_path: Option<String> = None;
+            let mut passphrase: Option<String> = None;
+            let mut mode = BundleImportMode::Merge;
+            let mut sync_local_hop = false;
+            let mut sync_settings = true;
+            let mut json_mode = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--passphrase" | "-p" => {
+                        i += 1;
+                        passphrase = args.get(i).cloned();
+                    }
+                    "--merge" => mode = BundleImportMode::Merge,
+                    "--replace" => mode = BundleImportMode::Replace,
+                    "--sync-hop" => sync_local_hop = true,
+                    "--no-settings" => sync_settings = false,
+                    "--json" => json_mode = true,
+                    other if !other.starts_with('-') && in_path.is_none() => {
+                        in_path = Some(other.to_string());
+                    }
+                    other => bail!("未知参数: {other}"),
+                }
+                i += 1;
+            }
+            let in_str = in_path.ok_or_else(|| {
+                anyhow!("用法: agy-route-cli bundle import <同步包.agybundle> [--passphrase <口令>] [--merge|--replace] [--sync-hop]")
+            })?;
+            let pass = read_bundle_passphrase(passphrase, false)?;
+            let store = Store::open_default()?;
+            let summary = import_bundle(
+                &store,
+                std::path::Path::new(&in_str),
+                &pass,
+                &BundleImportOptions {
+                    mode: Some(mode),
+                    sync_local_hop,
+                    sync_settings,
+                },
+            )?;
+            notify_gui_reload(&store);
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                let theme = Theme::stdout();
+                println!(
+                    "{}",
+                    theme.ok_line(&format!(
+                        "同步包导入完成 (来源 {} · 模式 {})：代理 +{} / 更新 {} · 账号 +{} / 更新 {} · 浏览器态 {} 份",
+                        summary.source_os,
+                        summary.mode,
+                        summary.proxies_added,
+                        summary.proxies_updated,
+                        summary.accounts_added,
+                        summary.accounts_updated,
+                        summary.browser_profiles_restored
+                    ))
+                );
+            }
+            Ok(0)
+        }
+        "inspect" => {
+            let json_mode = has_flag(args, "--json");
+            let in_str = args
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with('-'))
+                .ok_or_else(|| anyhow!("用法: agy-route-cli bundle inspect <同步包.agybundle> [--json]"))?;
+            let hdr = inspect_bundle(std::path::Path::new(in_str))?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&hdr)?);
+            } else {
+                let theme = Theme::stdout();
+                theme.print_header("agy-route 加密同步包检视", None);
+                theme.print_kv("格式版本", 14, &hdr.format);
+                theme.print_kv("来源平台", 14, &format!("{} / {}", hdr.source_os, hdr.source_arch));
+                theme.print_kv("导出时间", 14, &hdr.created_at);
+                theme.print_kv("代理节点", 14, &format!("{} 个", hdr.proxy_count));
+                theme.print_kv("账号数量", 14, &format!("{} 个", hdr.account_count));
+                theme.print_kv("浏览器登录态", 14, &format!("{} 份", hdr.browser_profile_count));
+                theme.print_kv("加密算法", 14, &format!("{} ({} 次) + AES-256-GCM", hdr.kdf, hdr.iterations));
+                println!();
+            }
+            Ok(0)
+        }
+        other => bail!(
+            "未知 bundle 子命令: {other}（支持 export / import / inspect）"
+        ),
+    }
+}
+
+async fn cmd_daemon(args: &[String]) -> Result<i32> {
+    let sub = args.first().map(String::as_str).unwrap_or("run");
+    if sub == "print-systemd" {
+        let user_mode = has_flag(args, "--user");
+        let with_web = has_flag(args, "--web");
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "/usr/local/bin/agy-route-cli".to_string());
+        let exec_line = if with_web {
+            format!("{exe} daemon --web 127.0.0.1:18922")
+        } else {
+            format!("{exe} daemon")
+        };
+        if user_mode {
+            println!(
+                "# 保存到 ~/.config/systemd/user/agy-route.service 后执行：\n\
+                 # systemctl --user daemon-reload && systemctl --user enable --now agy-route\n\
+                 [Unit]\n\
+                 Description=agy-route Headless Proxy Bridge & Quota Daemon\n\
+                 After=network-online.target\n\
+                 Wants=network-online.target\n\n\
+                 [Service]\n\
+                 Type=simple\n\
+                 ExecStart={exec_line}\n\
+                 Restart=on-failure\n\
+                 RestartSec=5\n\n\
+                 [Install]\n\
+                 WantedBy=default.target"
+            );
+        } else {
+            println!(
+                "# 保存到 /etc/systemd/system/agy-route.service 后执行：\n\
+                 # systemctl daemon-reload && systemctl enable --now agy-route\n\
+                 [Unit]\n\
+                 Description=agy-route Headless Proxy Bridge & Quota Daemon\n\
+                 After=network-online.target\n\
+                 Wants=network-online.target\n\n\
+                 [Service]\n\
+                 Type=simple\n\
+                 User=root\n\
+                 ExecStart={exec_line}\n\
+                 Restart=on-failure\n\
+                 RestartSec=5\n\
+                 LimitNOFILE=65535\n\n\
+                 [Install]\n\
+                 WantedBy=multi-user.target"
+            );
+        }
+        return Ok(0);
+    }
+
+    if sub == "reset-web-key" {
+        let mut revoke_devices = false;
+        for arg in &args[1..] {
+            match arg.as_str() {
+                "--revoke-devices" | "--revoke-all" => revoke_devices = true,
+                other => bail!("未知 reset-web-key 参数: {other}"),
+            }
+        }
+        let store = Store::open_default()?;
+        let (new_key, rec) =
+            crate::core::web_ui::reset_web_access_key(store.data_dir(), revoke_devices)?;
+        let theme = Theme::stdout();
+        theme.print_header(
+            "已生成新的 256-bit Web 访问密钥",
+            Some(&format!(
+                "哈希文件: {} (0600，不落明文)",
+                store.data_dir().join(".web_key.json").display()
+            )),
+        );
+        theme.print_kv("访问密钥", 12, &theme.bold(&new_key));
+        theme.print_kv("密钥标识", 12, &rec.key_id);
+        theme.print_kv(
+            "存储算法",
+            12,
+            &format!("PBKDF2-HMAC-SHA256 ({} 轮加盐哈希)", rec.iterations),
+        );
+        theme.print_kv(
+            "受信任设备",
+            12,
+            if revoke_devices {
+                "已清空全部旧设备，所有浏览器需凭新密钥重新绑定"
+            } else {
+                "保留现有受信任设备（如需全踢请加 --revoke-devices）"
+            },
+        );
+        println!(
+            "  {}",
+            theme.warn_badge("请立即复制保存上述密钥：终端仅此一次展示明文，后续不会再次打印。")
+        );
+        println!();
+        return Ok(0);
+    }
+
+    if sub == "revoke-web-devices" {
+        let store = Store::open_default()?;
+        let prev = crate::core::web_ui::load_trusted_devices(store.data_dir()).len();
+        crate::core::web_ui::save_trusted_devices(store.data_dir(), &[])?;
+        let theme = Theme::stdout();
+        theme.print_header("已吊销全部 Web 受信任设备", None);
+        theme.print_kv("清理设备数", 12, &format!("{prev} 台"));
+        println!(
+            "  {}",
+            theme.dim("若 daemon 正在运行，请重启 daemon 或在 Web 控制台「设置 → 已信任设备」中实时踢出。")
+        );
+        println!();
+        return Ok(0);
+    }
+
+    if sub != "run" && !sub.starts_with('-') {
+        bail!("未知 daemon 子命令: {sub}（支持 run / reset-web-key / revoke-web-devices / print-systemd）");
+    }
+
+    let mut no_refresh = false;
+    let mut no_bridge = false;
+    let mut web_bind_raw: Option<String> = None;
+    let mut web_key: Option<String> = None;
+    let mut web_no_auth = false;
+
+    let mut i = if sub == "run" { 1 } else { 0 };
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-refresh" => {
+                no_refresh = true;
+                i += 1;
+            }
+            "--no-bridge" => {
+                no_bridge = true;
+                i += 1;
+            }
+            "--web" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    web_bind_raw = Some(next.clone());
+                    i += 2;
+                } else {
+                    web_bind_raw = Some(format!(
+                        "127.0.0.1:{}",
+                        crate::core::web_ui::DEFAULT_WEB_UI_PORT
+                    ));
+                    i += 1;
+                }
+            }
+            "--web-key" | "--web-token" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("{} 缺少访问密钥参数（至少 24 字符）", args[i]))?;
+                web_key = Some(val.clone());
+                i += 2;
+            }
+            "--web-no-auth" => {
+                web_no_auth = true;
+                i += 1;
+            }
+            other => bail!("未知 daemon 参数: {other}"),
+        }
+    }
+
+    let store = Store::open_default()?;
+    let settings = store.load_settings()?;
+    let bridge = BridgeManager::new();
+
+    let mut web_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut web_started_info: Option<crate::core::web_ui::WebUiStarted> = None;
+    if let Some(ref raw_bind) = web_bind_raw {
+        let bind_addr = crate::core::web_ui::parse_web_bind_addr(raw_bind)?;
+        let explicit_key = web_key.or_else(|| {
+            std::env::var("AGY_WEB_KEY")
+                .ok()
+                .or_else(|| std::env::var("AGY_WEB_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty())
+        });
+        let (started, handle) = crate::core::web_ui::spawn_web_ui_server(
+            store.clone(),
+            bridge.clone(),
+            crate::core::web_ui::WebUiConfig {
+                bind_addr,
+                explicit_key,
+                allow_no_auth_loopback: web_no_auth,
+            },
+        )
+        .await?;
+        web_started_info = Some(started);
+        web_handle = Some(handle);
+    }
+
+    let proxies = store.list_proxies()?;
+    let mut ok_cnt = 0usize;
+    let mut err_cnt = 0usize;
+    if !no_bridge {
+        let sync_results = bridge.sync_nodes(&proxies).await;
+        for (id, res) in &sync_results {
+            match res {
+                Ok(_) => ok_cnt += 1,
+                Err(e) => {
+                    err_cnt += 1;
+                    eprintln!("[daemon] 代理桥接 {id} 启动失败: {e}");
+                }
+            }
+        }
+    }
+
+    let accounts = store.list_accounts()?;
+    let theme = Theme::stdout();
+    theme.print_header(
+        "agy-route 无头守护模式 (Headless Daemon)",
+        Some(&format!("数据目录: {}", store.data_dir().display())),
+    );
+    theme.print_kv(
+        "代理桥接池",
+        14,
+        &format!(
+            "{} 在线 {} 个 / 失败 {} 个（共 {} 个节点）",
+            theme.ok_badge("已同步"),
+            ok_cnt,
+            err_cnt,
+            proxies.len()
+        ),
+    );
+    theme.print_kv("账号池规模", 14, &format!("{} 个账号", accounts.len()));
+    theme.print_kv(
+        "自动额度巡检",
+        14,
+        &if no_refresh || !settings.quota_auto_refresh_enabled {
+            "已关闭".to_string()
+        } else {
+            format!("每 {} 分钟静默刷新非封禁号", settings.quota_auto_refresh_interval_mins)
+        },
+    );
+    if let Some(ref info) = web_started_info {
+        let display_host = if info.bind_addr.ip().is_unspecified() {
+            format!("http://<你的服务器IP>:{} (本机 http://127.0.0.1:{})", info.bind_addr.port(), info.bind_addr.port())
+        } else {
+            format!("http://{}", info.bind_addr)
+        };
+        theme.print_kv("Web 控制台", 14, &theme.cyan(&display_host));
+        if !info.auth_enabled {
+            theme.print_kv("登录鉴权", 14, &theme.warn_badge("仅本机 127.0.0.1 免密模式"));
+        } else if let Some(ref once_key) = info.generated_key_once {
+            theme.print_kv(
+                "首次访问密钥",
+                14,
+                &format!("{} {}", theme.ok_badge("256-bit 已生成"), theme.bold(once_key)),
+            );
+            println!(
+                "  {}",
+                theme.warn_badge("请立即保存上述密钥（仅本次打印，磁盘只存加盐哈希）；在浏览器勾选「记住此设备」即可 30 天免输。")
+            );
+        } else {
+            theme.print_kv(
+                "访问密钥",
+                14,
+                &format!(
+                    "{} 标识 {} · 已信任 {} 台设备（如需重置请运行 `daemon reset-web-key`）",
+                    theme.ok_badge("256-bit 密钥 + 设备绑定"),
+                    info.key_id.as_deref().unwrap_or("-"),
+                    info.trusted_device_count
+                ),
+            );
+        }
+    }
+    println!("  {}", theme.dim("提示：守护运行期间可直接并发调用 `agy-route-cli acp` / `agy-route-cli ls`；按 Ctrl+C / SIGTERM 优雅退出。"));
+    println!();
+
+    let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+    sync_tick.tick().await;
+    let refresh_mins = settings.quota_auto_refresh_interval_mins.max(15);
+    let mut quota_tick = tokio::time::interval(std::time::Duration::from_secs(refresh_mins * 60));
+    quota_tick.tick().await;
+
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    loop {
+        #[cfg(unix)]
+        let term_fut = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let term_fut = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[daemon] 收到 Ctrl+C，正在优雅关闭全部代理桥接…");
+                break;
+            }
+            _ = term_fut => {
+                println!("\n[daemon] 收到 SIGTERM，正在优雅关闭全部代理桥接…");
+                break;
+            }
+            _ = sync_tick.tick(), if !no_bridge => {
+                if let Ok(latest_proxies) = store.list_proxies() {
+                    let _ = bridge.sync_nodes(&latest_proxies).await;
+                }
+            }
+            _ = quota_tick.tick(), if !no_refresh => {
+                if let Ok(cur_settings) = store.load_settings()
+                    && cur_settings.quota_auto_refresh_enabled
+                    && let Ok(accs) = store.list_accounts()
+                {
+                    let mut refreshed = 0usize;
+                    for acc in accs {
+                        if acc.disabled || acc.bound_proxy_id.is_none() {
+                            continue;
+                        }
+                        if acc.quota.as_ref().is_some_and(|q| q.is_banned()) {
+                            continue;
+                        }
+                        if crate::daemon::refresh_single_quota_inner(&store, &bridge, &acc.id)
+                            .await
+                            .is_ok()
+                        {
+                            refreshed += 1;
+                        }
+                    }
+                    if refreshed > 0 {
+                        println!("[daemon] 定时静默巡检完成：已更新 {refreshed} 个健康账号额度");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(h) = web_handle {
+        h.abort();
+    }
+    bridge.stop_all().await;
+    println!("[daemon] 已释放全部本地代理监听端口，安全退出。");
+    Ok(0)
 }
