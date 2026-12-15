@@ -278,6 +278,7 @@ pub fn render_account_manage_modal(
             .proxy_for(acc.bound_proxy_id.as_deref())
             .is_some_and(|p| p.enabled && p.hk_redirected != Some(true));
     let is_banned_acc = acc.quota.as_ref().is_some_and(|q| q.is_banned());
+    let is_auth_expired_acc = acc.quota.as_ref().is_some_and(|q| q.is_auth_expired());
     let is_validation_acc = acc
         .quota
         .as_ref()
@@ -309,10 +310,14 @@ pub fn render_account_manage_modal(
     let aid_open_browser = acc.id.clone();
     let aid_verify_browser = acc.id.clone();
     let aid_appeal_browser = acc.id.clone();
+    let aid_reauth_top = acc.id.clone();
+    let aid_reauth_box = acc.id.clone();
     let aid_unbind_profile = acc.id.clone();
     let this_open_browser = this.clone();
     let this_verify_browser = this.clone();
     let this_appeal_browser = this.clone();
+    let this_reauth_top = this.clone();
+    let this_reauth_box = this.clone();
     let this_unbind_profile = this.clone();
 
     modal_backdrop(
@@ -356,6 +361,57 @@ pub fn render_account_manage_modal(
                         h_flex()
                             .items_center()
                             .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .id("drawer-reauth-top")
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if is_auth_expired_acc {
+                                        palette.status_err.opacity(0.6)
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if is_auth_expired_acc {
+                                        palette.status_err
+                                    } else {
+                                        palette.card_solid_bg
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if is_auth_expired_acc {
+                                            s.opacity(0.9)
+                                        } else {
+                                            s.bg(palette.subtle_bg)
+                                        }
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_auth_expired_acc {
+                                        palette.primary_fg
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let a = aid_reauth_top.clone();
+                                        let _ = this_reauth_top.update(cx, |w, cx| {
+                                            w.open_reauth_modal_for_account(&a, window, cx);
+                                        });
+                                    })
+                                    .child(lucide_icon(
+                                        CatalogIcon::KeyRound,
+                                        12.,
+                                        if is_auth_expired_acc {
+                                            palette.primary_fg
+                                        } else {
+                                            palette.text_secondary
+                                        },
+                                    ))
+                                    .child("重新授权"),
+                            )
                             .child(
                                 h_flex()
                                     .id("drawer-toggle-disable")
@@ -727,6 +783,35 @@ pub fn render_account_manage_modal(
                             .text_color(palette.text_secondary)
                             .child(summary_txt),
                     )
+                    .when(is_auth_expired_acc, |box_el| {
+                        let a_reauth = aid_reauth_box.clone();
+                        let t_reauth = this_reauth_box.clone();
+                        box_el.child(
+                            h_flex()
+                                .id("drawer-reauth-from-issue")
+                                .w_full()
+                                .py(px(6.5))
+                                .px(px(8.))
+                                .gap(px(5.))
+                                .rounded_lg()
+                                .bg(palette.status_err)
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.primary_fg)
+                                .on_click(move |_, window, cx| {
+                                    let a = a_reauth.clone();
+                                    let _ = t_reauth.update(cx, |w, cx| {
+                                        w.open_reauth_modal_for_account(&a, window, cx);
+                                    });
+                                })
+                                .child(lucide_icon(CatalogIcon::KeyRound, 12., palette.primary_fg))
+                                .child("一键重新授权（复用原出口与隔离浏览器）"),
+                        )
+                    })
                     .when(is_validation_acc && has_valid_proxy, |box_el| {
                         box_el.child(
                             h_flex()
@@ -1712,10 +1797,16 @@ pub fn render_oauth_modal(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .truncate()
                                     .text_size(px(15.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(palette.text_primary)
-                                    .child("添加账号"),
+                                    .child(match m.reauth_email.as_deref() {
+                                        Some(email) => {
+                                            format!("重新授权 · {}", ws.display_email(email))
+                                        }
+                                        None => "添加账号".to_string(),
+                                    }),
                             ),
                     )
                     .child(
@@ -7510,9 +7601,17 @@ pub fn render_update_modal(
                                     .text_color(palette.text_secondary)
                                     .on_click(move |_, _, cx| {
                                         let u = url.clone();
-                                        let _ = this_open_page.update(cx, |_, _| {
-                                            let _ = crate::core::process::open_url_in_browser(&u);
-                                        });
+                                        if let Err(e) =
+                                            crate::core::process::open_url_in_browser(&u)
+                                        {
+                                            let _ = this_open_page.update(cx, |w, cx| {
+                                                w.set_toast(
+                                                    ToastKind::Err,
+                                                    format!("打开发布页失败: {e}"),
+                                                );
+                                                cx.notify();
+                                            });
+                                        }
                                     })
                                     .child("打开发布页"),
                             )

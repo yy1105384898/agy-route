@@ -986,6 +986,7 @@ fn render_account_card(
     let proxy = ws.proxy_for(acc.bound_proxy_id.as_deref());
     let has_issue = acc.quota.as_ref().is_some_and(|q| q.has_ide_issue());
     let is_banned = acc.quota.as_ref().is_some_and(|q| q.is_banned());
+    let is_auth_expired = acc.quota.as_ref().is_some_and(|q| q.is_auth_expired());
     let is_validation = acc
         .quota
         .as_ref()
@@ -1014,6 +1015,7 @@ fn render_account_card(
     let aid_browser = acc.id.clone();
     let aid_verify = acc.id.clone();
     let aid_appeal = acc.id.clone();
+    let aid_reauth = acc.id.clone();
     let aid_toggle_disable = acc.id.clone();
     let currently_disabled = acc.disabled;
     let this_detail = this.clone();
@@ -1024,6 +1026,7 @@ fn render_account_card(
     let this_browser = this.clone();
     let this_verify = this.clone();
     let this_appeal = this.clone();
+    let this_reauth = this.clone();
     let this_toggle_disable = this.clone();
 
     let mut card = v_flex()
@@ -1628,7 +1631,30 @@ fn render_account_card(
                         .child(lucide_icon(CatalogIcon::RefreshCw, 12., palette.text_secondary))
                         .child(if is_refreshing { "刷新中" } else { "刷额度" }),
                 )
-                .child(if is_validation && can_open_browser {
+                .child(if is_auth_expired {
+                    h_flex()
+                        .id(SharedString::from(format!("acc-reauth-{}", acc.id)))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded_lg()
+                        .bg(palette.status_err)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.primary_fg)
+                        .on_click(move |_, window, cx| {
+                            let id_c = aid_reauth.clone();
+                            let _ = this_reauth.update(cx, |w, cx| {
+                                w.open_reauth_modal_for_account(&id_c, window, cx);
+                            });
+                        })
+                        .child(lucide_icon(CatalogIcon::KeyRound, 12., palette.primary_fg))
+                        .child("重新授权")
+                        .into_any_element()
+                } else if is_validation && can_open_browser {
                     h_flex()
                         .id(SharedString::from(format!("acc-verify-{}", acc.id)))
                         .items_center()
@@ -1880,6 +1906,7 @@ fn render_table_view(
         let proxy = ws.proxy_for(acc.bound_proxy_id.as_deref());
         let has_issue = acc.quota.as_ref().is_some_and(|q| q.has_ide_issue());
         let is_banned = acc.quota.as_ref().is_some_and(|q| q.is_banned());
+        let is_auth_expired = acc.quota.as_ref().is_some_and(|q| q.is_auth_expired());
         let is_validation = acc
             .quota
             .as_ref()
@@ -1899,6 +1926,7 @@ fn render_table_view(
         let aid_br = acc.id.clone();
         let aid_ver = acc.id.clone();
         let aid_app = acc.id.clone();
+        let aid_reauth_tbl = acc.id.clone();
         let aid_dis = acc.id.clone();
         let tbl_disabled = acc.disabled;
         let tbl_ide_armed = ws.is_ide_switch_armed(&acc.id);
@@ -1910,6 +1938,7 @@ fn render_table_view(
         let this_br = this.clone();
         let this_ver = this.clone();
         let this_app = this.clone();
+        let this_reauth_tbl = this.clone();
         let this_dis = this.clone();
 
         let proxy_desc = if !egress_enabled {
@@ -2093,7 +2122,27 @@ fn render_table_view(
                                 })
                                 .child("刷新"),
                         )
-                        .child(if is_validation && can_open_browser {
+                        .child(if is_auth_expired {
+                            div()
+                                .id(SharedString::from(format!("tbl-reauth-{}", acc.id)))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .bg(palette.status_err)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.primary_fg)
+                                .on_click(move |_, window, cx| {
+                                    let id = aid_reauth_tbl.clone();
+                                    let _ = this_reauth_tbl.update(cx, |w, cx| {
+                                        w.open_reauth_modal_for_account(&id, window, cx);
+                                    });
+                                })
+                                .child("重新授权")
+                                .into_any_element()
+                        } else if is_validation && can_open_browser {
                             div()
                                 .id(SharedString::from(format!("tbl-ver-{}", acc.id)))
                                 .px(px(8.))

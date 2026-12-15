@@ -1503,28 +1503,53 @@ pub fn shell_open_target(target: &str) -> Result<()> {
             ) -> isize;
         }
 
-        const SW_SHOWNORMAL: i32 = 1;
-        let op: Vec<u16> = OsStr::new("open")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let file: Vec<u16> = OsStr::new(trimmed)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                0,
-                op.as_ptr(),
-                file.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if rc <= 32 {
-            bail!("ShellExecuteW 打开失败 (code={rc})");
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
         }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+        let target_owned = trimmed.to_string();
+        // 严禁在 GPUI UI 主线程同步调用 ShellExecuteW：其内部会启动嵌套 Win32/COM 消息循环，
+        // 重入窗口过程导致 GPUI RefCell 二次借用触发 0xc0000409 闪退。
+        // 放到独立 STA 后台线程异步执行，彻底隔离 UI 消息泵。
+        std::thread::Builder::new()
+            .name("shell-open".into())
+            .spawn(move || {
+                let op: Vec<u16> = OsStr::new("open")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let file: Vec<u16> = OsStr::new(&target_owned)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    let hr = CoInitializeEx(
+                        ptr::null_mut(),
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                    );
+                    let rc = ShellExecuteW(
+                        0,
+                        op.as_ptr(),
+                        file.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
+                    if rc <= 32 {
+                        tracing::warn!("ShellExecuteW 打开目标失败 (code={rc}): {target_owned}");
+                    }
+                    if hr >= 0 {
+                        CoUninitialize();
+                    }
+                }
+            })
+            .context("创建后台线程调用 ShellExecuteW 失败")?;
         Ok(())
     }
     #[cfg(target_os = "macos")]

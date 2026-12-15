@@ -229,6 +229,8 @@ pub enum BackendCmd {
     StartOAuth {
         proxy_id: String,
         client_key: Option<String>,
+        /// 若为已有账号重新授权，传入该账号 ID 以便自动复用其已绑定的隔离浏览器 Profile 目录。
+        reauth_account_id: Option<String>,
     },
     /// 在隔离浏览器（Camoufox）中打开本次 OAuth 授权链接，并自动沉淀该 Profile 绑定到新账号
     OpenOAuthInBrowser {
@@ -3117,8 +3119,16 @@ async fn run_backend_loop(
             BackendCmd::StartOAuth {
                 proxy_id,
                 client_key,
+                reauth_account_id,
             } => {
-                *oauth_profile_dir.lock().await = None;
+                // 若是针对已有账号的「重新授权」，自动预置其已绑定的 Camoufox Profile 目录，免新建窗口
+                let preset_profile = reauth_account_id
+                    .as_deref()
+                    .and_then(|aid| store.get_account(aid).ok().flatten())
+                    .and_then(|acc| acc.browser_profile_dir)
+                    .map(|p| PathBuf::from(p.trim()))
+                    .filter(|p| p.is_dir());
+                *oauth_profile_dir.lock().await = preset_profile;
                 let st = store.clone();
                 let br = bridge.clone();
                 let art = auto_rt.clone();
@@ -6016,6 +6026,14 @@ async fn create_or_reuse_local_proxy_node(
     ))
 }
 
+/// 判断 Token 刷新错误是否属于 OAuth 授权永久失效（`invalid_grant` / Token 已过期或被撤销）。
+pub(crate) fn is_invalid_grant_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("invalid_grant")
+        || msg.contains("token has been expired or revoked")
+        || msg.contains("token has been revoked")
+}
+
 pub async fn refresh_single_quota_inner(
     store: &Store,
     bridge: &BridgeManager,
@@ -6028,9 +6046,32 @@ pub async fn refresh_single_quota_inner(
     let (target, _proxy_opt) = resolve_account_http_target(store, bridge, &settings, &acc).await?;
     let target_label = target.display_label();
 
-    let (fresh, refreshed) = ensure_fresh_token_via_target(&acc.token, &target).await?;
+    let (fresh, refreshed) = match ensure_fresh_token_via_target(&acc.token, &target).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            if is_invalid_grant_error(&e) {
+                let mut snap = acc.quota.clone().unwrap_or_default();
+                snap.ineligible_reason_code = Some("AUTH_EXPIRED".into());
+                snap.ineligible_reason_message = Some(
+                    "OAuth Token 已过期或被撤销 (invalid_grant)，请点击「重新授权」恢复".into(),
+                );
+                snap.fetched_at = chrono::Utc::now().timestamp();
+                acc.quota = Some(snap.clone());
+                let _ = store.upsert_account(&acc);
+                let _ = store.save_quota_snapshot(&acc.id, &snap);
+                anyhow::bail!(
+                    "授权已失效 (invalid_grant)：{} 的 Token 已过期或被撤销，请点「重新授权」恢复",
+                    acc.email
+                );
+            }
+            return Err(e);
+        }
+    };
     if refreshed {
         acc.token = fresh;
+        if let Some(ref mut q) = acc.quota {
+            q.clear_auth_expired();
+        }
         store.upsert_account(&acc)?;
     }
 
@@ -6311,9 +6352,32 @@ async fn refresh_single_quota_light_with_diff(
         .ok_or_else(|| anyhow!("账号不存在"))?;
     let (target, proxy_opt) = resolve_account_http_target(store, bridge, &settings, &acc).await?;
 
-    let (fresh, refreshed) = ensure_fresh_token_via_target(&acc.token, &target).await?;
+    let (fresh, refreshed) = match ensure_fresh_token_via_target(&acc.token, &target).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            if is_invalid_grant_error(&e) {
+                let mut snap = acc.quota.clone().unwrap_or_default();
+                snap.ineligible_reason_code = Some("AUTH_EXPIRED".into());
+                snap.ineligible_reason_message = Some(
+                    "OAuth Token 已过期或被撤销 (invalid_grant)，请点击「重新授权」恢复".into(),
+                );
+                snap.fetched_at = chrono::Utc::now().timestamp();
+                acc.quota = Some(snap.clone());
+                let _ = store.upsert_account(&acc);
+                let _ = store.save_quota_snapshot(&acc.id, &snap);
+                anyhow::bail!(
+                    "授权已失效 (invalid_grant)：{} 的 Token 已过期或被撤销，请点「重新授权」恢复",
+                    acc.email
+                );
+            }
+            return Err(e);
+        }
+    };
     if refreshed {
         acc.token = fresh;
+        if let Some(ref mut q) = acc.quota {
+            q.clear_auth_expired();
+        }
         store.upsert_account(&acc)?;
     }
 
@@ -6379,9 +6443,32 @@ pub async fn probe_single_ban_inner(
     let (target, _proxy_opt) = resolve_account_http_target(store, bridge, &settings, &acc).await?;
     let target_label = target.display_label();
 
-    let (fresh, refreshed) = ensure_fresh_token_via_target(&acc.token, &target).await?;
+    let (fresh, refreshed) = match ensure_fresh_token_via_target(&acc.token, &target).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            if is_invalid_grant_error(&e) {
+                let mut snap = acc.quota.clone().unwrap_or_default();
+                snap.ineligible_reason_code = Some("AUTH_EXPIRED".into());
+                snap.ineligible_reason_message = Some(
+                    "OAuth Token 已过期或被撤销 (invalid_grant)，请点击「重新授权」恢复".into(),
+                );
+                snap.fetched_at = chrono::Utc::now().timestamp();
+                acc.quota = Some(snap.clone());
+                let _ = store.upsert_account(&acc);
+                let _ = store.save_quota_snapshot(&acc.id, &snap);
+                anyhow::bail!(
+                    "授权已失效 (invalid_grant)：{} 的 Token 已过期或被撤销，请点「重新授权」恢复",
+                    acc.email
+                );
+            }
+            return Err(e);
+        }
+    };
     if refreshed {
         acc.token = fresh;
+        if let Some(ref mut q) = acc.quota {
+            q.clear_auth_expired();
+        }
         store.upsert_account(&acc)?;
     }
 
@@ -6702,9 +6789,15 @@ pub async fn import_refresh_token_via_proxy_inner(
         if bound_pid.is_some() {
             existing.bound_proxy_id = bound_pid.clone();
         }
+        if let Some(ref mut q) = existing.quota {
+            q.clear_auth_expired();
+        }
         existing.disabled = false;
         existing.disabled_reason = None;
         store.upsert_account(&existing)?;
+        if let Some(ref q) = existing.quota {
+            let _ = store.save_quota_snapshot(&existing.id, q);
+        }
         existing.id
     } else {
         let id = uuid::Uuid::new_v4().to_string();
@@ -6835,9 +6928,17 @@ async fn run_oauth_task(
         if existing.browser_profile_dir.is_none() {
             existing.browser_profile_dir = oauth_profile;
         }
+        if let Some(ref mut q) = existing.quota {
+            q.clear_auth_expired();
+        }
         existing.disabled = false;
         existing.disabled_reason = None;
         store.upsert_account(&existing)?;
+        if let Some(ref q) = existing.quota {
+            let _ = store.save_quota_snapshot(&existing.id, q);
+        }
+        // 重新授权成功后顺手刷新一次最新额度，失败不阻断授权结果
+        let _ = refresh_single_quota_inner(store, bridge, &existing.id).await;
         Ok(existing.email)
     } else {
         let rec = AccountRecord {

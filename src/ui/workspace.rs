@@ -262,6 +262,10 @@ pub struct OAuthModalState {
     pub status_text: String,
     pub in_progress: bool,
     pub error: Option<String>,
+    /// 若为已有账号重新授权，记录其 account_id / email / 原 oauth_client_key，自动复用原出口与隔离浏览器。
+    pub reauth_account_id: Option<String>,
+    pub reauth_email: Option<String>,
+    pub reauth_client_key: Option<String>,
 }
 
 pub struct ImportModalState {
@@ -1621,8 +1625,96 @@ impl Workspace {
             status_text: init_status,
             in_progress: false,
             error: None,
+            reauth_account_id: None,
+            reauth_email: None,
+            reauth_client_key: None,
         });
         cx.notify();
+    }
+
+    /// 针对已有账号发起「重新授权」：自动复用其原绑定出口、原 OAuth 通道与原 Camoufox Profile，
+    /// 直接打开授权弹窗并启动回调监听；授权成功后原位覆盖 Token 并清除失效标记。
+    pub fn open_reauth_modal_for_account(
+        &mut self,
+        account_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(acc) = self.accounts.iter().find(|a| a.id == account_id).cloned() else {
+            return;
+        };
+        // 关闭账号管理抽屉避免双弹窗叠加
+        self.account_manage_modal = None;
+
+        let chosen_proxy = if self.settings.proxy_egress_enabled {
+            acc.bound_proxy_id
+                .clone()
+                .filter(|pid| {
+                    self.proxies
+                        .iter()
+                        .any(|p| p.id == *pid && p.enabled && p.hk_redirected != Some(true))
+                })
+                .or_else(|| {
+                    self.available_free_proxies(None)
+                        .first()
+                        .map(|p| p.id.clone())
+                })
+        } else {
+            None
+        };
+        let proxy_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索代理：名称 / 地区 / IP / 端口")
+        });
+        let proxy_search_sub =
+            cx.subscribe(&proxy_search_input, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = state.read(cx).value().trim().to_ascii_lowercase();
+                    if let Some(ref mut m) = this.oauth_modal {
+                        m.proxy_search_query = q;
+                        cx.notify();
+                    }
+                }
+            });
+        let rt_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("也可直接粘贴该账号的新 refresh_token (1//...) 覆写")
+        });
+        let has_profile = acc
+            .browser_profile_dir
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|p| !p.is_empty() && std::path::Path::new(p).is_dir());
+        let profile_hint = if has_profile {
+            "将自动复用该账号已绑定的隔离浏览器窗口，"
+        } else {
+            ""
+        };
+        let init_status = format!(
+            "正在为 {} 重新授权：{profile_hint}完成后原位更新令牌并保留原备注、别名与出口绑定。",
+            self.display_email(&acc.email)
+        );
+        self.oauth_modal = Some(OAuthModalState {
+            mode: AddAccountMode::OAuth,
+            selected_proxy_id: chosen_proxy.clone(),
+            proxy_search_input,
+            proxy_search_query: String::new(),
+            _proxy_search_sub: proxy_search_sub,
+            rt_input,
+            auth_url: None,
+            local_port: None,
+            status_text: init_status,
+            in_progress: false,
+            error: None,
+            reauth_account_id: Some(acc.id.clone()),
+            reauth_email: Some(acc.email.clone()),
+            reauth_client_key: acc.token.oauth_client_key.clone(),
+        });
+        // 若出口就绪（或已关闭代理出口），直接自动拉起回调监听，用户一步即可点「打开授权」
+        if !self.settings.proxy_egress_enabled || chosen_proxy.is_some() {
+            self.start_oauth(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn close_oauth_modal(&mut self, cx: &mut Context<Self>) {
@@ -1654,9 +1746,12 @@ impl Workspace {
         } else {
             "正在启动本地桥接与 OAuth 回调监听...".into()
         };
+        let reauth_aid = m.reauth_account_id.clone();
+        let reauth_ck = m.reauth_client_key.clone();
         self.send_cmd(BackendCmd::StartOAuth {
             proxy_id: pid,
-            client_key: None,
+            client_key: reauth_ck,
+            reauth_account_id: reauth_aid,
         });
         cx.notify();
     }

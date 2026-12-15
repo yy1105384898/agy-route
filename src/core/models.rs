@@ -39,7 +39,7 @@ pub const MIHOMO_HOP_PORT: u16 = 11899;
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yy1105384898/agy-route/releases/latest";
 /// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
-pub const APP_BUILD_ID: &str = "20261215-02";
+pub const APP_BUILD_ID: &str = "20261215-03";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
@@ -446,15 +446,32 @@ impl QuotaSnapshot {
         false
     }
 
-    /// 是否存在会阻断 IDE 正常使用或触发 403/验证的异常状态。
+    /// 是否因 OAuth `invalid_grant`（Refresh Token 过期或被撤销）导致授权失效。
+    pub fn is_auth_expired(&self) -> bool {
+        self.ineligible_reason_code
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|c| c.eq_ignore_ascii_case("AUTH_EXPIRED"))
+    }
+
+    /// 清除由 `invalid_grant` 写入的「授权失效」标记（重新授权或导入新 Token 成功后调用）。
+    pub fn clear_auth_expired(&mut self) {
+        if self.is_auth_expired() {
+            self.ineligible_reason_code = None;
+            self.ineligible_reason_message = None;
+        }
+    }
+
+    /// 是否存在会阻断 IDE 正常使用或触发 403/验证/授权失效的异常状态。
     pub fn has_ide_issue(&self) -> bool {
         self.is_banned()
+            || self.is_auth_expired()
             || self.is_forbidden
             || self.validation_required
             || self.ide_ineligible
     }
 
-    /// 供卡片徽章与 CLI 列表使用的简短异常标签（严格遵循 Antigravity Tools `banned > location > validation` 优先级）。
+    /// 供卡片徽章与 CLI 列表使用的简短异常标签（严格遵循 `banned > auth_expired > location > validation` 优先级）。
     pub fn short_issue_badge(&self) -> Option<&'static str> {
         let code = self
             .ineligible_reason_code
@@ -464,6 +481,8 @@ impl QuotaSnapshot {
             .to_ascii_uppercase();
         if self.is_banned() {
             Some("TOS封禁")
+        } else if self.is_auth_expired() {
+            Some("授权失效")
         } else if code == "UNSUPPORTED_LOCATION" {
             Some("地区受限")
         } else if self.validation_required || code == "VALIDATION_REQUIRED" {
@@ -481,6 +500,16 @@ impl QuotaSnapshot {
     pub fn issue_summary(&self) -> Option<String> {
         if !self.has_ide_issue() {
             return None;
+        }
+        if self.is_auth_expired() {
+            return Some(
+                self.ineligible_reason_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("OAuth Token 已过期或被撤销 (invalid_grant)，请点击「重新授权」恢复")
+                    .to_string(),
+            );
         }
         if self.is_banned() {
             if let Some(raw) = self.forbidden_reason.as_deref() {
@@ -1303,5 +1332,29 @@ mod tests {
         let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize");
         assert!(decoded.privacy_mask_accounts);
         assert!(!decoded.proxy_egress_enabled);
+    }
+
+    #[test]
+    fn quota_snapshot_auth_expired_badge_issue_and_clear() {
+        let mut snap = QuotaSnapshot::default();
+        assert!(!snap.is_auth_expired());
+        assert!(!snap.has_ide_issue());
+        assert_eq!(snap.short_issue_badge(), None);
+
+        snap.ineligible_reason_code = Some("AUTH_EXPIRED".into());
+        snap.ineligible_reason_message = Some("OAuth Token 已过期".into());
+        assert!(snap.is_auth_expired());
+        assert!(snap.has_ide_issue());
+        assert_eq!(snap.short_issue_badge(), Some("授权失效"));
+        assert!(
+            snap.issue_summary()
+                .as_deref()
+                .is_some_and(|s| s.contains("OAuth Token 已过期"))
+        );
+
+        snap.clear_auth_expired();
+        assert!(!snap.is_auth_expired());
+        assert!(!snap.has_ide_issue());
+        assert_eq!(snap.short_issue_badge(), None);
     }
 }
