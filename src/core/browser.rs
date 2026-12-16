@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rand::Rng;
@@ -1591,51 +1590,81 @@ fn extract_zip_archive(_zip_path: &Path, _dest_dir: &Path) -> Result<()> {
     bail!("当前平台暂不支持自动解压安装 Camoufox")
 }
 
-/// 纯 Rust 在线下载并安装官方最新版 Camoufox 独立内核（Windows / macOS arm64 & x86_64）至 `<data_dir>/camoufox/`，零 Python/Node 依赖。
+/// 纯 Rust 在线下载并安装官方最新版 Camoufox/Camoucat 独立内核（Windows / macOS arm64 & x86_64）至 `<data_dir>/camoufox/`，零 Python/Node 依赖。
 pub async fn install_camoufox_from_github<F>(
     data_dir: &Path,
     proxy_url_opt: Option<&str>,
+    github_download_mirror: &str,
     mut on_progress: F,
 ) -> Result<(PathBuf, Option<String>)>
 where
     F: FnMut(CamoufoxInstallProgress),
 {
-    let ua = format!("agy-route/1.1 ({}; {})", std::env::consts::OS, std::env::consts::ARCH);
-    let mut client_builder = reqwest::Client::builder()
-        .user_agent(ua)
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(600));
-
-    if let Some(proxy_url) = proxy_url_opt.and_then(format_download_proxy_url) {
-        let proxy = reqwest::Proxy::all(&proxy_url)
-            .with_context(|| format!("无效下载代理地址: {proxy_url}"))?;
-        client_builder = client_builder.proxy(proxy);
-    }
-    let client = client_builder.build()?;
+    let ua = format!("agy-route/1.3 ({}; {})", std::env::consts::OS, std::env::consts::ARCH);
+    let proxy_target_opt = proxy_url_opt
+        .and_then(format_download_proxy_url)
+        .as_deref()
+        .map(ProxyTarget::from_hop_setting)
+        .filter(|t| !matches!(t, ProxyTarget::Direct));
 
     on_progress(CamoufoxInstallProgress {
         active: true,
-        stage: "正在查询 Camoufox 最新官方版本…".into(),
+        stage: "正在查询隔离浏览器最新官方版本…".into(),
         downloaded_bytes: 0,
         total_bytes: None,
         version: None,
     });
 
-    let release: GithubReleaseResponse = client
-        .get(CAMOUFOX_LATEST_RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("请求 GitHub Camoufox Releases 失败（如需代理请在设置页配置本机前置跳板）")?
-        .error_for_status()
-        .context("GitHub Releases API 返回错误状态")?
-        .json()
-        .await
-        .context("解析 Camoufox Release 元数据失败")?;
+    // 元数据查询仅几 KB：有代理先试代理，失败回退直连
+    let mut api_targets: Vec<ProxyTarget> = Vec::new();
+    if let Some(ref pt) = proxy_target_opt {
+        api_targets.push(pt.clone());
+    }
+    api_targets.push(ProxyTarget::Direct);
+
+    let mut release_opt: Option<GithubReleaseResponse> = None;
+    let mut api_err: Option<anyhow::Error> = None;
+    for t in &api_targets {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(&ua)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30));
+        if let Some(pu) = t.reqwest_proxy_url() {
+            if let Ok(px) = reqwest::Proxy::all(&pu) {
+                builder = builder.no_proxy().proxy(px);
+            }
+        } else {
+            builder = builder.no_proxy();
+        }
+        let Ok(c) = builder.build() else {
+            continue;
+        };
+        match c
+            .get(CAMOUFOX_LATEST_RELEASE_API)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.json::<GithubReleaseResponse>().await {
+                Ok(rel) => {
+                    release_opt = Some(rel);
+                    break;
+                }
+                Err(e) => api_err = Some(anyhow!("解析隔离浏览器 Release 元数据失败: {e}")),
+            },
+            Ok(resp) => api_err = Some(anyhow!("GitHub Releases API 返回 HTTP {}", resp.status())),
+            Err(e) => api_err = Some(anyhow!("经 {} 请求 GitHub Releases 失败: {e}", t.display_label())),
+        }
+    }
+    let release = release_opt.ok_or_else(|| {
+        api_err.unwrap_or_else(|| {
+            anyhow!("请求 GitHub 隔离浏览器 Releases 失败（请检查网络连接或前置代理）")
+        })
+    })?;
 
     let asset = select_current_platform_camoufox_asset(&release.assets).ok_or_else(|| {
         anyhow!(
-            "在 Camoufox 最新 Release 中未找到适配当前平台 ({}/{}) 的 ZIP 包",
+            "在隔离浏览器最新 Release 中未找到适配当前平台 ({}/{}) 的 ZIP 包",
             std::env::consts::OS,
             std::env::consts::ARCH
         )
@@ -1646,7 +1675,7 @@ where
         || dl_url_lower.starts_with("https://release-assets.githubusercontent.com/"))
     {
         bail!(
-            "安全拦截：拒绝从非 GitHub 官方 HTTPS 域下载 Camoufox ({})",
+            "安全拦截：拒绝从非 GitHub 官方 HTTPS 域下载隔离浏览器 ({})",
             asset.browser_download_url
         );
     }
@@ -1666,41 +1695,31 @@ where
         version: tag_ver.clone(),
     });
 
-    let mut resp = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await
-        .with_context(|| format!("下载 {} 失败", asset.name))?
-        .error_for_status()
-        .context("下载 Camoufox 压缩包返回 HTTP 错误")?;
-
-    let total_bytes = resp.content_length().or(asset.size);
-    let mut file = std::fs::File::create(&part_zip)
-        .with_context(|| format!("创建临时下载文件 {} 失败", part_zip.display()))?;
-
-    let mut downloaded: u64 = 0;
-    let mut last_report = Instant::now();
-    while let Some(chunk) = resp.chunk().await.context("读取下载数据流中断")? {
-        file.write_all(&chunk).context("写入临时下载文件失败")?;
-        downloaded += chunk.len() as u64;
-        if last_report.elapsed() >= Duration::from_millis(220) {
+    let proxy_list: Vec<ProxyTarget> = proxy_target_opt.into_iter().collect();
+    let candidates = crate::core::updater::build_github_download_candidates(
+        &asset.browser_download_url,
+        github_download_mirror,
+        &proxy_list,
+    );
+    let outcome = crate::core::updater::download_file_with_mirror_fallback(
+        &part_zip,
+        &candidates,
+        &ua,
+        10 * 1024 * 1024,
+        None,
+        |p| {
             on_progress(CamoufoxInstallProgress {
                 active: true,
-                stage: "正在下载 Camoufox 内核…".into(),
-                downloaded_bytes: downloaded,
-                total_bytes,
+                stage: p.stage,
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes.or(asset.size),
                 version: tag_ver.clone(),
             });
-            last_report = Instant::now();
-        }
-    }
-    file.flush()?;
-    drop(file);
-
-    if downloaded < 10 * 1024 * 1024 {
-        let _ = std::fs::remove_file(&part_zip);
-        bail!("下载文件体积过小（仅 {downloaded} 字节），可能被网络拦截，请检查代理后重试");
-    }
+        },
+    )
+    .await
+    .with_context(|| format!("下载 {} 失败", asset.name))?;
+    let downloaded = outcome.downloaded_bytes;
 
     // 重命名为标准 .zip 后缀，确保 PowerShell Expand-Archive 等工具均可正常识别
     std::fs::rename(&part_zip, &ready_zip)

@@ -7417,6 +7417,91 @@ pub fn render_update_modal(
             },
         )
         .when_some(progress_block, |el, b| el.child(b))
+        .child({
+            let cur_mirror = crate::core::updater::normalize_github_mirror_setting(
+                &ws.settings.github_download_mirror,
+            );
+            let presets: &[(&str, &str, &str)] = &[
+                ("upd-m-auto", "自动(直连·慢切镜像)", ""),
+                ("upd-m-ghfast", "ghfast.top", "https://ghfast.top/"),
+                ("upd-m-ghproxy", "gh-proxy.com", "https://gh-proxy.com/"),
+                ("upd-m-hk", "hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
+                ("upd-m-direct", "仅原站", crate::core::models::GITHUB_MIRROR_MODE_DIRECT),
+            ];
+            let is_custom = !cur_mirror.is_empty()
+                && !presets.iter().any(|(_, _, v)| cur_mirror.eq_ignore_ascii_case(v));
+            let mut row = h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .child("下载通道："),
+                );
+            for &(id_s, lbl, val) in presets {
+                let active = cur_mirror.eq_ignore_ascii_case(val);
+                let this_pick = this.clone();
+                let val_owned = val.to_string();
+                row = row.child(
+                    div()
+                        .id(id_s)
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(if active {
+                            palette.accent_indigo
+                        } else {
+                            palette.border
+                        })
+                        .bg(if active {
+                            palette.primary_bg
+                        } else {
+                            palette.card_solid_bg
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .text_size(px(10.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            palette.primary_fg
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(move |_, window, cx| {
+                            if downloading {
+                                return;
+                            }
+                            let _ = this_pick.update(cx, |w, cx| {
+                                w.set_github_download_mirror(&val_owned, window, cx);
+                            });
+                        })
+                        .child(lbl),
+                );
+            }
+            if is_custom {
+                row = row.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded_lg()
+                        .bg(palette.ok_tint)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.status_ok)
+                        .child(crate::core::updater::github_mirror_display_label(&cur_mirror)),
+                );
+            }
+            row
+        })
         .child(
             h_flex()
                 .w_full()

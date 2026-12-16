@@ -1233,6 +1233,136 @@ pub fn render_settings(
                                         ),
                                 ),
                         )
+                        .child({
+                            let cur_mirror = crate::core::updater::normalize_github_mirror_setting(
+                                &ws.settings.github_download_mirror,
+                            );
+                            let presets: Vec<(&str, &str, &str)> = vec![
+                                ("mirror-auto", "自动（直连优先 · 慢/败切镜像）", ""),
+                                ("mirror-ghfast", "ghfast.top", "https://ghfast.top/"),
+                                ("mirror-ghproxy", "gh-proxy.com", "https://gh-proxy.com/"),
+                                ("mirror-hk", "hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
+                                ("mirror-direct", "仅官方原站", crate::core::models::GITHUB_MIRROR_MODE_DIRECT),
+                            ];
+                            let this_save_mirror = this.clone();
+                            let mut preset_row = h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.));
+                            for (id_s, label, val) in presets {
+                                let active = cur_mirror.eq_ignore_ascii_case(val);
+                                let this_pick = this.clone();
+                                let val_owned = val.to_string();
+                                preset_row = preset_row.child(
+                                    div()
+                                        .id(id_s)
+                                        .px(px(9.))
+                                        .py(px(4.))
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(if active {
+                                            palette.accent_indigo
+                                        } else {
+                                            palette.border
+                                        })
+                                        .bg(if active {
+                                            palette.primary_bg
+                                        } else {
+                                            palette.card_solid_bg
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .text_size(px(11.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active {
+                                            palette.primary_fg
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            let _ = this_pick.update(cx, |w, cx| {
+                                                w.set_github_download_mirror(&val_owned, window, cx);
+                                            });
+                                        })
+                                        .child(label),
+                                );
+                            }
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .pt(px(6.))
+                                .border_t_1()
+                                .border_color(palette.border)
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child("GitHub 下载镜像加速（软件更新 / 隔离浏览器 / 内核 / 桥接通用）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("默认先直连官方原站，若失败、超时或持续低于 150 KB/s 自动切换镜像；也可手动固定镜像或填自建反代前缀"),
+                                        ),
+                                )
+                                .child(preset_row)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&ws.settings_form.github_download_mirror)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-save-github-mirror")
+                                                .flex_shrink_0()
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .rounded_lg()
+                                                .bg(palette.card_solid_bg)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.subtle_bg))
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = this_save_mirror.update(cx, |w, cx| {
+                                                        w.submit_settings(cx);
+                                                        w.set_toast(
+                                                            ToastKind::Ok,
+                                                            format!(
+                                                                "已保存下载镜像：{}",
+                                                                crate::core::updater::github_mirror_display_label(
+                                                                    &w.settings.github_download_mirror
+                                                                )
+                                                            ),
+                                                        );
+                                                    });
+                                                })
+                                                .child("保存镜像"),
+                                        ),
+                                )
+                        })
                 })
                 .into_any_element()
         }

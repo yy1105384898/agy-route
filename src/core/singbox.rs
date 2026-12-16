@@ -105,8 +105,12 @@ pub fn read_singbox_version(exe: &Path) -> Option<String> {
     })
 }
 
-/// 从 GitHub 官方 Release 一键下载当前平台对应的 sing-box 稳定版内核至 `<data_dir>/singbox/`。
-pub async fn download_singbox_kernel(data_dir: &Path, target: &ProxyTarget) -> Result<PathBuf> {
+/// 从 GitHub 官方 Release 一键下载当前平台对应的 sing-box 稳定版内核至 `<data_dir>/singbox/`（支持直连优先 + 失败/过慢自动切镜像）。
+pub async fn download_singbox_kernel(
+    data_dir: &Path,
+    target: &ProxyTarget,
+    github_download_mirror: &str,
+) -> Result<PathBuf> {
     let client = build_http_client_for_target(target, 30)?;
     let resp = client
         .get(SINGBOX_RELEASES_API)
@@ -134,20 +138,20 @@ pub async fn download_singbox_kernel(data_dir: &Path, target: &ProxyTarget) -> R
     let _ = std::fs::remove_dir_all(&extract_dir);
     std::fs::create_dir_all(&extract_dir)?;
 
-    let dl_client = build_http_client_for_target(target, 240)?;
-    let dl_resp = dl_client
-        .get(&download_url)
-        .header(reqwest::header::USER_AGENT, "agy-route-singbox-downloader")
-        .send()
-        .await
-        .with_context(|| format!("下载 {asset_name} 失败"))?;
-    if !dl_resp.status().is_success() {
-        bail!("下载 {asset_name} 返回异常状态: {}", dl_resp.status());
-    }
-    let bytes = dl_resp.bytes().await.context("读取下载响应体失败")?;
-    if bytes.len() < 1024 * 500 {
-        bail!("下载文件体积异常偏小（{} 字节）", bytes.len());
-    }
+    let proxy_slice = if matches!(target, ProxyTarget::Direct) {
+        Vec::new()
+    } else {
+        vec![target.clone()]
+    };
+    let (bytes, _channel) = crate::core::updater::download_bytes_with_mirror_fallback(
+        &download_url,
+        github_download_mirror,
+        &proxy_slice,
+        "agy-route-singbox-downloader",
+        1024 * 500,
+    )
+    .await
+    .with_context(|| format!("下载 {asset_name} 失败"))?;
     std::fs::write(&archive_path, &bytes)
         .with_context(|| format!("写入临时压缩包失败: {}", archive_path.display()))?;
 

@@ -79,10 +79,10 @@ jobs:
           cp README.md README_EN.md LICENSE THIRD_PARTY_NOTICES.md "$STAGE/"
           TARBALL="dist/agy-route-cli-${TAG}-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "$TARBALL" -C dist "$(basename "$STAGE")"
-          (cd dist && sha256sum "$(basename "$TARBALL")" > "SHA256SUMS-linux-${{ matrix.arch }}.txt")
+          (cd dist && sha256sum "$(basename "$TARBALL")" > "CHECKSUMS-linux-${{ matrix.arch }}.txt")
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
           echo "TARBALL=${TARBALL}" >> "$GITHUB_ENV"
-          echo "SUMFILE=dist/SHA256SUMS-linux-${{ matrix.arch }}.txt" >> "$GITHUB_ENV"
+          echo "SUMFILE=dist/CHECKSUMS-linux-${{ matrix.arch }}.txt" >> "$GITHUB_ENV"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -96,7 +96,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
           files: |
             ${{ env.TARBALL }}
             ${{ env.SUMFILE }}

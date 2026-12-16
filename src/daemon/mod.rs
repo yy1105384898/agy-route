@@ -3301,6 +3301,7 @@ async fn run_backend_loop(
                     let res = install_camoufox_from_github(
                         &data_dir,
                         proxy_override.as_deref(),
+                        &settings.github_download_mirror,
                         move |prog| {
                             let _ = tx_prog.try_send(BackendEvent::CamoufoxInstallProgress(prog));
                         },
@@ -4090,7 +4091,14 @@ async fn run_backend_loop(
                         }))
                         .await;
                     let proxy_opt = resolve_preferred_tunnel_http_proxy(&st, &settings).await;
-                    match install_or_repair_components(st.data_dir(), proxy_opt.as_deref(), need_cf).await {
+                    match install_or_repair_components(
+                        st.data_dir(),
+                        proxy_opt.as_deref(),
+                        need_cf,
+                        &settings.github_download_mirror,
+                    )
+                    .await
+                    {
                         Ok(msg) => {
                             let _ = tx.send(BackendEvent::ToastOk(msg)).await;
                         }
@@ -4205,16 +4213,26 @@ async fn run_backend_loop(
 
                     let settings = st.load_settings().unwrap_or_default();
                     let primary = ProxyTarget::from_hop_setting(&settings.default_local_hop);
-                    let dl_res = match download_mihomo_kernel(st.data_dir(), &primary).await {
+                    let dl_res = match download_mihomo_kernel(
+                        st.data_dir(),
+                        &primary,
+                        &settings.github_download_mirror,
+                    )
+                    .await
+                    {
                         Ok(p) => Ok(p),
                         Err(first_err) if !matches!(primary, ProxyTarget::Direct) => {
-                            download_mihomo_kernel(st.data_dir(), &ProxyTarget::Direct)
-                                .await
-                                .map_err(|direct_err| {
-                                    anyhow!(
-                                        "下载 Mihomo 内核失败（前置: {first_err}；直连回退: {direct_err}）"
-                                    )
-                                })
+                            download_mihomo_kernel(
+                                st.data_dir(),
+                                &ProxyTarget::Direct,
+                                &settings.github_download_mirror,
+                            )
+                            .await
+                            .map_err(|direct_err| {
+                                anyhow!(
+                                    "下载 Mihomo 内核失败（前置: {first_err}；直连回退: {direct_err}）"
+                                )
+                            })
                         }
                         Err(e) => Err(e),
                     };
@@ -4276,6 +4294,7 @@ async fn run_backend_loop(
                     let dl_res = match crate::core::singbox::download_singbox_kernel(
                         st.data_dir(),
                         &primary,
+                        &settings.github_download_mirror,
                     )
                     .await
                     {
@@ -4284,6 +4303,7 @@ async fn run_backend_loop(
                             crate::core::singbox::download_singbox_kernel(
                                 st.data_dir(),
                                 &ProxyTarget::Direct,
+                                &settings.github_download_mirror,
                             )
                             .await
                             .map_err(|direct_err| {

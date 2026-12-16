@@ -3036,8 +3036,11 @@ async fn cmd_browser(args: &[String]) -> Result<i32> {
                 proxy_opt.unwrap_or("直连")
             );
             let mut last_pct: i32 = -1;
-            let (exe, ver) =
-                install_camoufox_from_github(store.data_dir(), proxy_opt, |p| {
+            let (exe, ver) = install_camoufox_from_github(
+                store.data_dir(),
+                proxy_opt,
+                &settings.github_download_mirror,
+                |p| {
                     if let Some(total) = p.total_bytes.filter(|&t| t > 0) {
                         let pct = ((p.downloaded_bytes as f64 / total as f64) * 100.0).round() as i32;
                         if pct != last_pct && (pct % 5 == 0 || pct == 100) {
@@ -3568,7 +3571,13 @@ async fn cmd_gemini_bridge(args: &[String]) -> Result<i32> {
             let proxy_opt = if hop.is_empty() { None } else { Some(hop) };
             let need_cf = has_flag(args, "--with-cloudflared")
                 || settings.gemini_bridge_tunnel_mode.requires_cloudflared();
-            let msg = install_or_repair_components(store.data_dir(), proxy_opt, need_cf).await?;
+            let msg = install_or_repair_components(
+                store.data_dir(),
+                proxy_opt,
+                need_cf,
+                &settings.github_download_mirror,
+            )
+            .await?;
             notify_gui_reload(&store);
             println!("{msg}");
             Ok(0)

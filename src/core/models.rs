@@ -40,8 +40,16 @@ pub const MIHOMO_HOP_PORT: u16 = 11899;
 /// 默认软件联网更新源（指向个人二开仓库 GitHub Releases，也支持在设置页改为任意自建静态服务器 `latest.json`）
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yy1105384898/agy-route/releases/latest";
+/// 内置实测可用的 GitHub 下载镜像加速站（默认按直连优先、失败或过慢时依次自动切换，也支持手动指定）
+pub const BUILTIN_GITHUB_MIRRORS: &[(&str, &str)] = &[
+    ("ghfast.top", "https://ghfast.top/"),
+    ("gh-proxy.com", "https://gh-proxy.com/"),
+    ("hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
+];
+/// 仅使用官方原站下载（禁用第三方镜像加速）的设置哨兵值
+pub const GITHUB_MIRROR_MODE_DIRECT: &str = "direct";
 /// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
-pub const APP_BUILD_ID: &str = "20261216-04";
+pub const APP_BUILD_ID: &str = "20261216-05";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
@@ -1020,6 +1028,9 @@ pub struct AppSettings {
     /// 软件更新源 URL（支持 GitHub Releases API 或任意自建静态服务器 `latest.json`）
     #[serde(default = "default_update_feed_url")]
     pub update_feed_url: String,
+    /// GitHub 下载镜像策略：`""`/`"auto"`=默认原站直连、过慢或失败自动切镜像；`"direct"`=仅原站；或填自定义镜像前缀（如 `https://ghfast.top/`）
+    #[serde(default)]
+    pub github_download_mirror: String,
     /// 自定义反代 / 自建固定公网 HTTPS Origin（如 https://mcp.example.com，完全脱离 cloudflared）
     #[serde(default)]
     pub gemini_bridge_custom_origin: String,
@@ -1114,6 +1125,7 @@ impl Default for AppSettings {
             auto_hop_failover: true,
             auto_check_update: true,
             update_feed_url: default_update_feed_url(),
+            github_download_mirror: String::new(),
             gemini_bridge_custom_origin: String::new(),
             gemini_bridge_ssh_tunnel_enabled: false,
             gemini_bridge_ssh_target: String::new(),

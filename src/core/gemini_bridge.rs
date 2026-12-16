@@ -816,10 +816,11 @@ fn extract_zip_win_blocking(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 探测可用 `node` 可执行文件；Windows 若未安装则自动从 nodejs.org 免安装拉取便携版 `node.exe` 至 `<data_dir>/bin/`。
+/// 探测可用 `node` 可执行文件；Windows 若未安装则自动免安装拉取便携版 `node.exe` 至 `<data_dir>/bin/`（支持直连优先 + 失败/过慢自动切国内 npmmirror）。
 async fn ensure_node_executable(
     agy_data_dir: &Path,
     proxy_url_opt: Option<&str>,
+    github_download_mirror: &str,
 ) -> Result<PathBuf> {
     let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
     if let Some(found) = find_executable_in_enriched_path(agy_data_dir, bin_name) {
@@ -833,63 +834,152 @@ async fn ensure_node_executable(
         if target_node.is_file() {
             return Ok(target_node);
         }
-        // 优先走代理，失败自动回退直连（国内 nodejs.org 通常直连很快）
+        let mirror_mode = crate::core::updater::normalize_github_mirror_setting(github_download_mirror);
+        let direct_only = mirror_mode == crate::core::models::GITHUB_MIRROR_MODE_DIRECT;
+        let prefer_mirror = !mirror_mode.is_empty() && !direct_only;
+
+        let index_bases: Vec<&str> = if direct_only {
+            vec!["https://nodejs.org/dist"]
+        } else if prefer_mirror {
+            vec!["https://npmmirror.com/mirrors/node", "https://nodejs.org/dist"]
+        } else {
+            vec!["https://nodejs.org/dist", "https://npmmirror.com/mirrors/node"]
+        };
+
         let mut last_err = None;
         let mut ver_opt: Option<String> = None;
-        let mut used_proxy: Option<&str> = None;
-        for cand_proxy in [proxy_url_opt, None] {
-            if let Ok(client) = build_download_client(cand_proxy, 30) {
-                match client.get("https://nodejs.org/dist/index.json").send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        if let Ok(list) = resp.json::<Vec<Value>>().await {
-                            let picked = list
-                                .iter()
-                                .find(|item| {
-                                    let is_lts = item
-                                        .get("lts")
-                                        .is_some_and(|v| v.is_string() || v.as_bool() == Some(true));
-                                    let has_win_zip = item
-                                        .get("files")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|arr| {
-                                            arr.iter().any(|f| f.as_str() == Some("win-x64-zip"))
-                                        });
-                                    is_lts && has_win_zip
-                                })
-                                .and_then(|item| item.get("version").and_then(Value::as_str))
-                                .map(str::to_string);
-                            if let Some(v) = picked {
-                                ver_opt = Some(v);
-                                used_proxy = cand_proxy;
-                                break;
+        'outer: for base in &index_bases {
+            let index_url = format!("{base}/index.json");
+            for cand_proxy in [None, proxy_url_opt] {
+                if cand_proxy.is_some() && base.contains("npmmirror") {
+                    continue;
+                }
+                if let Ok(client) = build_download_client(cand_proxy, 15) {
+                    match client.get(&index_url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(list) = resp.json::<Vec<Value>>().await {
+                                let picked = list
+                                    .iter()
+                                    .find(|item| {
+                                        let is_lts = item
+                                            .get("lts")
+                                            .is_some_and(|v| v.is_string() || v.as_bool() == Some(true));
+                                        let has_win_zip = item
+                                            .get("files")
+                                            .and_then(Value::as_array)
+                                            .is_some_and(|arr| {
+                                                arr.iter().any(|f| f.as_str() == Some("win-x64-zip"))
+                                            });
+                                        is_lts && has_win_zip
+                                    })
+                                    .and_then(|item| item.get("version").and_then(Value::as_str))
+                                    .map(str::to_string);
+                                if let Some(v) = picked {
+                                    ver_opt = Some(v);
+                                    break 'outer;
+                                }
                             }
                         }
+                        Ok(resp) => last_err = Some(anyhow!("{base} 返回 HTTP {}", resp.status())),
+                        Err(e) => last_err = Some(e.into()),
                     }
-                    Ok(resp) => last_err = Some(anyhow!("nodejs.org 返回 HTTP {}", resp.status())),
-                    Err(e) => last_err = Some(e.into()),
                 }
             }
         }
         let ver = ver_opt.ok_or_else(|| {
             last_err.unwrap_or_else(|| {
-                anyhow!("未检测到 Node.js 且自动查询 nodejs.org 失败，请安装 Node.js 或检查网络代理")
+                anyhow!("未检测到 Node.js 且自动查询版本列表失败，请安装 Node.js 或检查网络")
             })
         })?;
-        let dl_url = format!("https://nodejs.org/dist/{ver}/node-{ver}-win-x64.zip");
-        let client = build_download_client(used_proxy, 300)?;
-        let bytes = client
-            .get(&dl_url)
-            .send()
-            .await
-            .with_context(|| format!("自动下载便携版 Node.js ({ver}) 失败"))?
-            .error_for_status()
-            .context("下载 Node.js 便携包返回 HTTP 错误")?
-            .bytes()
-            .await?;
+
+        let official_url = format!("https://nodejs.org/dist/{ver}/node-{ver}-win-x64.zip");
+        let mirror_url = format!("https://npmmirror.com/mirrors/node/{ver}/node-{ver}-win-x64.zip");
+        let proxy_target = proxy_url_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::bridge::probe::ProxyTarget::from_hop_setting)
+            .filter(|t| !matches!(t, crate::bridge::probe::ProxyTarget::Direct));
+
+        let mut cands: Vec<crate::core::updater::DownloadCandidate> = Vec::new();
+        if direct_only {
+            cands.push(crate::core::updater::DownloadCandidate {
+                url: official_url.clone(),
+                target: crate::bridge::probe::ProxyTarget::Direct,
+                label: "nodejs.org 原站直连".into(),
+                enable_slow_fallback: false,
+            });
+            if let Some(pt) = proxy_target {
+                let lbl = format!("nodejs.org 经 {}", pt.display_label());
+                cands.push(crate::core::updater::DownloadCandidate {
+                    url: official_url,
+                    target: pt,
+                    label: lbl,
+                    enable_slow_fallback: false,
+                });
+            }
+        } else if prefer_mirror {
+            cands.push(crate::core::updater::DownloadCandidate {
+                url: mirror_url,
+                target: crate::bridge::probe::ProxyTarget::Direct,
+                label: "npmmirror 国内镜像".into(),
+                enable_slow_fallback: true,
+            });
+            cands.push(crate::core::updater::DownloadCandidate {
+                url: official_url.clone(),
+                target: crate::bridge::probe::ProxyTarget::Direct,
+                label: "nodejs.org 原站直连".into(),
+                enable_slow_fallback: true,
+            });
+            if let Some(pt) = proxy_target {
+                let lbl = format!("nodejs.org 经 {}", pt.display_label());
+                cands.push(crate::core::updater::DownloadCandidate {
+                    url: official_url,
+                    target: pt,
+                    label: lbl,
+                    enable_slow_fallback: false,
+                });
+            }
+        } else {
+            // 默认自动：原站直连优先，失败/过慢自动切阿里国内镜像
+            cands.push(crate::core::updater::DownloadCandidate {
+                url: official_url.clone(),
+                target: crate::bridge::probe::ProxyTarget::Direct,
+                label: "nodejs.org 原站直连".into(),
+                enable_slow_fallback: true,
+            });
+            cands.push(crate::core::updater::DownloadCandidate {
+                url: mirror_url,
+                target: crate::bridge::probe::ProxyTarget::Direct,
+                label: "npmmirror 国内镜像".into(),
+                enable_slow_fallback: true,
+            });
+            if let Some(pt) = proxy_target {
+                let lbl = format!("nodejs.org 经 {}", pt.display_label());
+                cands.push(crate::core::updater::DownloadCandidate {
+                    url: official_url,
+                    target: pt,
+                    label: lbl,
+                    enable_slow_fallback: false,
+                });
+            }
+        }
+        if let Some(last) = cands.last_mut() {
+            last.enable_slow_fallback = false;
+        }
+
         let tmp_zip = bin_dir.join("node-portable.zip");
         let tmp_dir = bin_dir.join("node-portable-staging");
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::write(&tmp_zip, &bytes)?;
+        crate::core::updater::download_file_with_mirror_fallback(
+            &tmp_zip,
+            &cands,
+            "agy-route/1.3",
+            5 * 1024 * 1024,
+            None,
+            |_| {},
+        )
+        .await
+        .with_context(|| format!("自动下载便携版 Node.js ({ver}) 失败"))?;
         let zip_c = tmp_zip.clone();
         let dir_c = tmp_dir.clone();
         let ex_res = tokio::task::spawn_blocking(move || extract_zip_win_blocking(&zip_c, &dir_c))
@@ -913,16 +1003,17 @@ async fn ensure_node_executable(
     }
     #[cfg(not(windows))]
     {
-        let _ = proxy_url_opt;
+        let _ = (proxy_url_opt, github_download_mirror);
         bail!("未检测到 Node.js（请先安装 Node.js 18+ 后重试）")
     }
 }
 
-/// 优先用本机 `git clone`，若新电脑未装 Git 则自动回退直接下载 GitHub 仓库 ZIP 解压。
+/// 优先用本机 `git clone`，若新电脑未装 Git 则自动回退下载 GitHub 仓库 ZIP 解压（支持直连优先 + 失败/过慢自动切镜像）。
 async fn clone_or_download_gemini_bridge_repo(
     repo_dir: &Path,
     agy_data_dir: &Path,
     proxy_url_opt: Option<&str>,
+    github_download_mirror: &str,
 ) -> Result<()> {
     if repo_dir.exists() {
         let _ = std::fs::remove_dir_all(repo_dir);
@@ -960,18 +1051,24 @@ async fn clone_or_download_gemini_bridge_repo(
         let _ = std::fs::remove_dir_all(repo_dir);
     }
 
-    // 回退：零 Git 依赖，直接拉 GitHub main.zip 解压
+    // 回退：零 Git 依赖，拉取 GitHub main.zip（支持镜像加速与慢速自动切换）
     let zip_url = "https://github.com/Sword-New-New/Gemini-Bridge/archive/refs/heads/main.zip";
-    let client = build_download_client(proxy_url_opt, 180)?;
-    let bytes = client
-        .get(zip_url)
-        .send()
-        .await
-        .context("下载 Gemini-Bridge 源码压缩包失败（未装 Git 且网络拉取失败，请检查代理）")?
-        .error_for_status()
-        .context("下载 Gemini-Bridge 源码返回 HTTP 错误")?
-        .bytes()
-        .await?;
+    let proxy_list: Vec<crate::bridge::probe::ProxyTarget> = proxy_url_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::bridge::probe::ProxyTarget::from_hop_setting)
+        .filter(|t| !matches!(t, crate::bridge::probe::ProxyTarget::Direct))
+        .into_iter()
+        .collect();
+    let (bytes, _ch) = crate::core::updater::download_bytes_with_mirror_fallback(
+        zip_url,
+        github_download_mirror,
+        &proxy_list,
+        "agy-route/1.3",
+        1024,
+    )
+    .await
+    .context("下载 Gemini-Bridge 源码压缩包失败（未装 Git 且网络拉取失败，请检查代理或镜像设置）")?;
     let tmp_zip = agy_data_dir.join("gemini-bridge-main.zip");
     let tmp_stage = agy_data_dir.join("gemini-bridge-staging");
     let _ = std::fs::remove_dir_all(&tmp_stage);
@@ -1354,6 +1451,7 @@ pub async fn install_or_repair_components(
     agy_data_dir: &Path,
     proxy_url_opt: Option<&str>,
     need_cloudflared: bool,
+    github_download_mirror: &str,
 ) -> Result<String> {
     std::fs::create_dir_all(agy_data_dir)?;
     let bin_dir = dirs::home_dir()
@@ -1363,17 +1461,23 @@ pub async fn install_or_repair_components(
 
     // 1. 仅在 Cloudflare 模式下按需安装 cloudflared（自定义反代模式零依赖）
     if need_cloudflared && detect_cloudflared(agy_data_dir).is_none() {
-        install_cloudflared_binary(&bin_dir, proxy_url_opt).await?;
+        install_cloudflared_binary(&bin_dir, proxy_url_opt, github_download_mirror).await?;
     }
 
     // 2. 克隆或免 Git 下载 ~/.agy-route/gemini-bridge-repo
     let repo_dir = agy_data_dir.join("gemini-bridge-repo");
     if !repo_dir.join("extension").join("build.mjs").is_file() {
-        clone_or_download_gemini_bridge_repo(&repo_dir, agy_data_dir, proxy_url_opt).await?;
+        clone_or_download_gemini_bridge_repo(
+            &repo_dir,
+            agy_data_dir,
+            proxy_url_opt,
+            github_download_mirror,
+        )
+        .await?;
     }
 
     // 3. 自动探测或 Windows 免安装补齐 Node.js，构建 Firefox 未打包扩展并修补 strict_min_version -> "128.0"
-    let node_exe = ensure_node_executable(agy_data_dir, proxy_url_opt).await?;
+    let node_exe = ensure_node_executable(agy_data_dir, proxy_url_opt, github_download_mirror).await?;
     let mut node_cmd = Command::new(&node_exe);
     #[cfg(windows)]
     {
@@ -1506,22 +1610,18 @@ pub async fn install_or_repair_components(
 }
 
 #[allow(unused_variables)]
-async fn install_cloudflared_binary(dest_dir: &Path, proxy_url_opt: Option<&str>) -> Result<PathBuf> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent("agy-route/1.1")
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(300));
-    if let Some(raw_p) = proxy_url_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        let url = if raw_p.contains("://") {
-            raw_p.to_string()
-        } else {
-            format!("http://{raw_p}")
-        };
-        if let Ok(px) = reqwest::Proxy::all(&url) {
-            builder = builder.proxy(px);
-        }
-    }
-    let client = builder.build()?;
+async fn install_cloudflared_binary(
+    dest_dir: &Path,
+    proxy_url_opt: Option<&str>,
+    github_download_mirror: &str,
+) -> Result<PathBuf> {
+    let proxy_list: Vec<crate::bridge::probe::ProxyTarget> = proxy_url_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::bridge::probe::ProxyTarget::from_hop_setting)
+        .filter(|t| !matches!(t, crate::bridge::probe::ProxyTarget::Direct))
+        .into_iter()
+        .collect();
 
     #[cfg(target_os = "macos")]
     {
@@ -1533,15 +1633,15 @@ async fn install_cloudflared_binary(dest_dir: &Path, proxy_url_opt: Option<&str>
         let url = format!(
             "https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
         );
-        let bytes = client
-            .get(&url)
-            .send()
-            .await
-            .context("下载 cloudflared 官方压缩包失败")?
-            .error_for_status()
-            .context("下载 cloudflared 返回 HTTP 错误")?
-            .bytes()
-            .await?;
+        let (bytes, _ch) = crate::core::updater::download_bytes_with_mirror_fallback(
+            &url,
+            github_download_mirror,
+            &proxy_list,
+            "agy-route/1.3",
+            1024 * 1024,
+        )
+        .await
+        .context("下载 cloudflared 官方压缩包失败")?;
         let tmp_tgz = dest_dir.join("cloudflared-dl.tgz");
         std::fs::write(&tmp_tgz, &bytes)?;
         let status = Command::new("/usr/bin/tar")
@@ -1574,14 +1674,15 @@ async fn install_cloudflared_binary(dest_dir: &Path, proxy_url_opt: Option<&str>
     #[cfg(windows)]
     {
         let url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
-        let bytes = client
-            .get(url)
-            .send()
-            .await
-            .context("下载 cloudflared.exe 失败")?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let (bytes, _ch) = crate::core::updater::download_bytes_with_mirror_fallback(
+            url,
+            github_download_mirror,
+            &proxy_list,
+            "agy-route/1.3",
+            1024 * 1024,
+        )
+        .await
+        .context("下载 cloudflared.exe 失败")?;
         let target = dest_dir.join("cloudflared.exe");
         std::fs::write(&target, &bytes)?;
         return Ok(target);
@@ -1589,7 +1690,7 @@ async fn install_cloudflared_binary(dest_dir: &Path, proxy_url_opt: Option<&str>
 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = client;
+        let _ = proxy_list;
         bail!("请先安装 cloudflared 到 PATH")
     }
 }

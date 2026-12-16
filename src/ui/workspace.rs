@@ -406,6 +406,7 @@ pub struct SettingsFormState {
     pub ide_router_port: Entity<InputState>,
     pub auto_switch_cooldown_secs: Entity<InputState>,
     pub update_feed_url: Entity<InputState>,
+    pub github_download_mirror: Entity<InputState>,
 }
 
 pub struct OnboardingModalState {
@@ -876,6 +877,11 @@ impl Workspace {
                 InputState::new(window, cx)
                     .placeholder(crate::core::models::DEFAULT_UPDATE_FEED_URL)
                     .default_value(s.update_feed_url.clone())
+            }),
+            github_download_mirror: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("留空=自动（直连优先，慢/败自动切镜像）；或填 https://你的镜像/")
+                    .default_value(s.github_download_mirror.clone())
             }),
         }
     }
@@ -3648,8 +3654,36 @@ impl Workspace {
         } else {
             raw_feed
         };
+        let raw_mirror = self
+            .settings_form
+            .github_download_mirror
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        next.github_download_mirror =
+            crate::core::updater::normalize_github_mirror_setting(&raw_mirror);
         self.settings = next.clone();
         self.send_cmd(BackendCmd::SaveSettings(next));
+        cx.notify();
+    }
+
+    pub fn set_github_download_mirror(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = crate::core::updater::normalize_github_mirror_setting(raw);
+        let label = crate::core::updater::github_mirror_display_label(&norm);
+        self.settings.github_download_mirror = norm.clone();
+        self.settings_form
+            .github_download_mirror
+            .update(cx, |st, cx| {
+                st.set_value(norm, window, cx);
+            });
+        self.send_cmd(BackendCmd::SaveSettings(self.settings.clone()));
+        self.set_toast(ToastKind::Ok, format!("下载通道已切换为：{label}"));
         cx.notify();
     }
 
