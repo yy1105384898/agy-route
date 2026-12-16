@@ -1,9 +1,7 @@
 name: Release Windows (Installer & Portable)
 
+# 仅保留手动触发（workflow_dispatch），避免推 v* tag 时自动构建不含本地内置 sing-box.exe 的包并覆写已发布 Release。
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
