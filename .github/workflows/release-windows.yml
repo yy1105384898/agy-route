@@ -1,7 +1,9 @@
 name: Release Windows (Installer & Portable)
 
-# 仅保留手动触发（workflow_dispatch），避免推 v* tag 时自动构建不含本地内置 sing-box.exe 的包并覆写已发布 Release。
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -31,6 +33,30 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked
 
+      - name: Bundle official sing-box kernel (Windows amd64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "agy-route-ci"; "Accept" = "application/vnd.github+json" }
+          if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object {
+            $_.name -match 'windows-amd64\.zip$' -and $_.name -notmatch 'legacy|fips'
+          } | Select-Object -First 1
+          if (-not $asset) { throw "Failed to locate official sing-box windows-amd64.zip asset" }
+          Write-Host "Downloading $($asset.name) ($($rel.tag_name))..."
+          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
+          $extractDir = Join-Path $env:RUNNER_TEMP "sing-box-extract"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $sbExe = Get-ChildItem -Path $extractDir -Filter "sing-box.exe" -Recurse | Select-Object -First 1
+          if (-not $sbExe) { throw "sing-box.exe not found inside $($asset.name)" }
+          Copy-Item $sbExe.FullName "target/release/sing-box.exe" -Force
+          & "target/release/sing-box.exe" version
+
       - name: Package Portable ZIP, Inno Setup EXE & SHA256SUMS
         shell: pwsh
         run: |
@@ -54,6 +80,9 @@ jobs:
 
           Copy-Item "target/release/agy-route.exe" "$stage/"
           Copy-Item "target/release/agy-route-cli.exe" "$stage/"
+          if (Test-Path "target/release/sing-box.exe") {
+            Copy-Item "target/release/sing-box.exe" "$stage/"
+          }
           Copy-Item "README.md" "$stage/"
           Copy-Item "README_EN.md" "$stage/"
           Copy-Item "LICENSE" "$stage/"

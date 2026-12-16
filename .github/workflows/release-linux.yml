@@ -1,7 +1,9 @@
 name: Release Linux (Headless CLI + Web UI)
 
-# 仅保留手动触发，避免推 v* tag 时干扰本地二开 Release 资产。
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:

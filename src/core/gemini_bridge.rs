@@ -679,6 +679,53 @@ pub fn build_enriched_path(agy_data_dir: &Path) -> String {
     let mut dirs_vec: Vec<PathBuf> = vec![agy_data_dir.join("bin")];
     if let Some(home) = dirs::home_dir() {
         dirs_vec.push(home.join(".local").join("bin"));
+        #[cfg(windows)]
+        {
+            for rel in [
+                r".volta\bin",
+                r"scoop\shims",
+                r"AppData\Local\Programs\nodejs",
+                r"AppData\Local\Programs\Git\cmd",
+                r"AppData\Roaming\npm",
+            ] {
+                let p = home.join(rel);
+                if p.is_dir() && !dirs_vec.contains(&p) {
+                    dirs_vec.push(p);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for abs in [
+            r"C:\Program Files\nodejs",
+            r"C:\Program Files (x86)\nodejs",
+            r"C:\nvm4w\nodejs",
+            r"C:\Program Files\Git\cmd",
+            r"C:\Program Files (x86)\Git\cmd",
+        ] {
+            let p = PathBuf::from(abs);
+            if p.is_dir() && !dirs_vec.contains(&p) {
+                dirs_vec.push(p);
+            }
+        }
+        if let Some(local_data) = dirs::data_local_dir() {
+            let py_root = local_data.join("Programs").join("Python");
+            if let Ok(entries) = std::fs::read_dir(&py_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if !dirs_vec.contains(&p) {
+                            dirs_vec.push(p.clone());
+                        }
+                        let scripts = p.join("Scripts");
+                        if scripts.is_dir() && !dirs_vec.contains(&scripts) {
+                            dirs_vec.push(scripts);
+                        }
+                    }
+                }
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -688,7 +735,10 @@ pub fn build_enriched_path(agy_data_dir: &Path) -> String {
     if let Some(cf) = detect_cloudflared(agy_data_dir)
         && let Some(parent) = cf.parent()
     {
-        dirs_vec.push(parent.to_path_buf());
+        let p = parent.to_path_buf();
+        if !dirs_vec.contains(&p) {
+            dirs_vec.push(p);
+        }
     }
     if let Ok(existing) = std::env::var("PATH") {
         for p in std::env::split_paths(&existing) {
@@ -700,6 +750,271 @@ pub fn build_enriched_path(agy_data_dir: &Path) -> String {
     std::env::join_paths(dirs_vec)
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+fn find_executable_in_enriched_path(agy_data_dir: &Path, bin_name: &str) -> Option<PathBuf> {
+    let path_str = build_enriched_path(agy_data_dir);
+    for dir in std::env::split_paths(&path_str) {
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn build_download_client(proxy_url_opt: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("agy-route/1.3")
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(raw_p) = proxy_url_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let url = if raw_p.contains("://") {
+            raw_p.to_string()
+        } else {
+            format!("http://{raw_p}")
+        };
+        if let Ok(px) = reqwest::Proxy::all(&url) {
+            builder = builder.proxy(px);
+        }
+    }
+    Ok(builder.build()?)
+}
+
+#[cfg(windows)]
+fn extract_zip_win_blocking(zip_path: &Path, dest_dir: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::fs::create_dir_all(dest_dir)?;
+    if let Ok(out) = std::process::Command::new("tar.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .output()
+        && out.status.success()
+    {
+        return Ok(());
+    }
+    let ps = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:AGY_ZIP, $env:AGY_DEST)";
+    let _ = std::fs::remove_dir_all(dest_dir);
+    let _ = std::fs::create_dir_all(dest_dir);
+    let out = std::process::Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("AGY_ZIP", zip_path)
+        .env("AGY_DEST", dest_dir)
+        .output()
+        .context("调用系统解压命令失败")?;
+    if !out.status.success() {
+        bail!(
+            "解压 ZIP 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// 探测可用 `node` 可执行文件；Windows 若未安装则自动从 nodejs.org 免安装拉取便携版 `node.exe` 至 `<data_dir>/bin/`。
+async fn ensure_node_executable(
+    agy_data_dir: &Path,
+    proxy_url_opt: Option<&str>,
+) -> Result<PathBuf> {
+    let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+    if let Some(found) = find_executable_in_enriched_path(agy_data_dir, bin_name) {
+        return Ok(found);
+    }
+    #[cfg(windows)]
+    {
+        let bin_dir = agy_data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir)?;
+        let target_node = bin_dir.join("node.exe");
+        if target_node.is_file() {
+            return Ok(target_node);
+        }
+        // 优先走代理，失败自动回退直连（国内 nodejs.org 通常直连很快）
+        let mut last_err = None;
+        let mut ver_opt: Option<String> = None;
+        let mut used_proxy: Option<&str> = None;
+        for cand_proxy in [proxy_url_opt, None] {
+            if let Ok(client) = build_download_client(cand_proxy, 30) {
+                match client.get("https://nodejs.org/dist/index.json").send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(list) = resp.json::<Vec<Value>>().await {
+                            let picked = list
+                                .iter()
+                                .find(|item| {
+                                    let is_lts = item
+                                        .get("lts")
+                                        .is_some_and(|v| v.is_string() || v.as_bool() == Some(true));
+                                    let has_win_zip = item
+                                        .get("files")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|arr| {
+                                            arr.iter().any(|f| f.as_str() == Some("win-x64-zip"))
+                                        });
+                                    is_lts && has_win_zip
+                                })
+                                .and_then(|item| item.get("version").and_then(Value::as_str))
+                                .map(str::to_string);
+                            if let Some(v) = picked {
+                                ver_opt = Some(v);
+                                used_proxy = cand_proxy;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(resp) => last_err = Some(anyhow!("nodejs.org 返回 HTTP {}", resp.status())),
+                    Err(e) => last_err = Some(e.into()),
+                }
+            }
+        }
+        let ver = ver_opt.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                anyhow!("未检测到 Node.js 且自动查询 nodejs.org 失败，请安装 Node.js 或检查网络代理")
+            })
+        })?;
+        let dl_url = format!("https://nodejs.org/dist/{ver}/node-{ver}-win-x64.zip");
+        let client = build_download_client(used_proxy, 300)?;
+        let bytes = client
+            .get(&dl_url)
+            .send()
+            .await
+            .with_context(|| format!("自动下载便携版 Node.js ({ver}) 失败"))?
+            .error_for_status()
+            .context("下载 Node.js 便携包返回 HTTP 错误")?
+            .bytes()
+            .await?;
+        let tmp_zip = bin_dir.join("node-portable.zip");
+        let tmp_dir = bin_dir.join("node-portable-staging");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::write(&tmp_zip, &bytes)?;
+        let zip_c = tmp_zip.clone();
+        let dir_c = tmp_dir.clone();
+        let ex_res = tokio::task::spawn_blocking(move || extract_zip_win_blocking(&zip_c, &dir_c))
+            .await
+            .map_err(|e| anyhow!("解压 Node.js 线程异常: {e}"))
+            .and_then(|r| r);
+        let _ = std::fs::remove_file(&tmp_zip);
+        if let Err(e) = ex_res {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+        let extracted_node = tmp_dir.join(format!("node-{ver}-win-x64")).join("node.exe");
+        if !extracted_node.is_file() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            bail!("解压便携版 Node.js 后未找到 node.exe");
+        }
+        std::fs::copy(&extracted_node, &target_node)
+            .with_context(|| format!("安装便携版 node.exe 到 {} 失败", target_node.display()))?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Ok(target_node);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = proxy_url_opt;
+        bail!("未检测到 Node.js（请先安装 Node.js 18+ 后重试）")
+    }
+}
+
+/// 优先用本机 `git clone`，若新电脑未装 Git 则自动回退直接下载 GitHub 仓库 ZIP 解压。
+async fn clone_or_download_gemini_bridge_repo(
+    repo_dir: &Path,
+    agy_data_dir: &Path,
+    proxy_url_opt: Option<&str>,
+) -> Result<()> {
+    if repo_dir.exists() {
+        let _ = std::fs::remove_dir_all(repo_dir);
+    }
+    let git_bin = find_executable_in_enriched_path(
+        agy_data_dir,
+        if cfg!(windows) { "git.exe" } else { "git" },
+    );
+    if let Some(git_exe) = git_bin {
+        let mut git_cmd = Command::new(&git_exe);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            git_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        git_cmd
+            .env("PATH", build_enriched_path(agy_data_dir))
+            .args(["clone", "--depth", "1", GEMINI_BRIDGE_GIT_URL])
+            .arg(repo_dir)
+            .stdin(Stdio::null());
+        if let Some(p) = proxy_url_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            let full_p = if p.contains("://") {
+                p.to_string()
+            } else {
+                format!("http://{p}")
+            };
+            git_cmd.env("HTTPS_PROXY", &full_p).env("HTTP_PROXY", &full_p);
+        }
+        if let Ok(out) = git_cmd.output().await
+            && out.status.success()
+            && repo_dir.join("extension").join("build.mjs").is_file()
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(repo_dir);
+    }
+
+    // 回退：零 Git 依赖，直接拉 GitHub main.zip 解压
+    let zip_url = "https://github.com/Sword-New-New/Gemini-Bridge/archive/refs/heads/main.zip";
+    let client = build_download_client(proxy_url_opt, 180)?;
+    let bytes = client
+        .get(zip_url)
+        .send()
+        .await
+        .context("下载 Gemini-Bridge 源码压缩包失败（未装 Git 且网络拉取失败，请检查代理）")?
+        .error_for_status()
+        .context("下载 Gemini-Bridge 源码返回 HTTP 错误")?
+        .bytes()
+        .await?;
+    let tmp_zip = agy_data_dir.join("gemini-bridge-main.zip");
+    let tmp_stage = agy_data_dir.join("gemini-bridge-staging");
+    let _ = std::fs::remove_dir_all(&tmp_stage);
+    std::fs::write(&tmp_zip, &bytes)?;
+
+    #[cfg(windows)]
+    {
+        let zc = tmp_zip.clone();
+        let sc = tmp_stage.clone();
+        let res = tokio::task::spawn_blocking(move || extract_zip_win_blocking(&zc, &sc))
+            .await
+            .map_err(|e| anyhow!("解压 Gemini-Bridge 线程异常: {e}"))
+            .and_then(|r| r);
+        let _ = std::fs::remove_file(&tmp_zip);
+        res?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(&tmp_stage)?;
+        let out = Command::new("unzip")
+            .args(["-q", "-o"])
+            .arg(&tmp_zip)
+            .arg("-d")
+            .arg(&tmp_stage)
+            .output()
+            .await
+            .context("调用 unzip 解压 Gemini-Bridge 失败")?;
+        let _ = std::fs::remove_file(&tmp_zip);
+        if !out.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_stage);
+            bail!("解压 Gemini-Bridge ZIP 失败");
+        }
+    }
+
+    let extracted = std::fs::read_dir(&tmp_stage)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir() && p.join("extension").join("build.mjs").is_file())
+        .ok_or_else(|| anyhow!("解压 Gemini-Bridge 源码包后未找到 extension/build.mjs"))?;
+    std::fs::rename(&extracted, repo_dir)
+        .with_context(|| format!("移动 Gemini-Bridge 目录至 {} 失败", repo_dir.display()))?;
+    let _ = std::fs::remove_dir_all(&tmp_stage);
+    Ok(())
 }
 
 /// 从任意日志文本中提取第一个 `https://<subdomain>.trycloudflare.com` Quick Tunnel Origin。
@@ -1051,45 +1366,15 @@ pub async fn install_or_repair_components(
         install_cloudflared_binary(&bin_dir, proxy_url_opt).await?;
     }
 
-    // 2. 克隆或复用 ~/.agy-route/gemini-bridge-repo
+    // 2. 克隆或免 Git 下载 ~/.agy-route/gemini-bridge-repo
     let repo_dir = agy_data_dir.join("gemini-bridge-repo");
     if !repo_dir.join("extension").join("build.mjs").is_file() {
-        if repo_dir.exists() {
-            let _ = std::fs::remove_dir_all(&repo_dir);
-        }
-        let mut git_cmd = Command::new("git");
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            git_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        git_cmd
-            .env("PATH", build_enriched_path(agy_data_dir))
-            .args(["clone", "--depth", "1", GEMINI_BRIDGE_GIT_URL])
-            .arg(&repo_dir)
-            .stdin(Stdio::null());
-        if let Some(p) = proxy_url_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            let full_p = if p.contains("://") {
-                p.to_string()
-            } else {
-                format!("http://{p}")
-            };
-            git_cmd.env("HTTPS_PROXY", &full_p).env("HTTP_PROXY", &full_p);
-        }
-        let out = git_cmd
-            .output()
-            .await
-            .context("调用 git clone 下载 Gemini-Bridge 失败")?;
-        if !out.status.success() {
-            bail!(
-                "克隆 Gemini-Bridge 仓库失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
+        clone_or_download_gemini_bridge_repo(&repo_dir, agy_data_dir, proxy_url_opt).await?;
     }
 
-    // 3. 构建 Firefox 未打包扩展并修补 strict_min_version -> "128.0"（兼容全系 Camoufox 135~159+）
-    let mut node_cmd = Command::new("node");
+    // 3. 自动探测或 Windows 免安装补齐 Node.js，构建 Firefox 未打包扩展并修补 strict_min_version -> "128.0"
+    let node_exe = ensure_node_executable(agy_data_dir, proxy_url_opt).await?;
+    let mut node_cmd = Command::new(&node_exe);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1102,12 +1387,12 @@ pub async fn install_or_repair_components(
         .stdin(Stdio::null())
         .output()
         .await
-        .context("调用 node 构建 Gemini-Bridge Firefox 扩展失败（请确认已安装 Node.js）")?;
+        .with_context(|| format!("调用 {} 构建 Gemini-Bridge Firefox 扩展失败", node_exe.display()))?;
     if !node_out.status.success() {
-        bail!(
-            "构建 Firefox 扩展失败: {}",
-            String::from_utf8_lossy(&node_out.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&node_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&node_out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("构建 Firefox 扩展失败: {detail}");
     }
 
     let mf_path = repo_dir.join("dist").join("firefox").join("manifest.json");
@@ -1159,6 +1444,8 @@ pub async fn install_or_repair_components(
         ps_cmd
             .creation_flags(CREATE_NO_WINDOW)
             .current_dir(&repo_dir)
+            .env("PATH", build_enriched_path(agy_data_dir))
+            .env("NODE_USE_ENV_PROXY", "1")
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -1167,15 +1454,29 @@ pub async fn install_or_repair_components(
                 r".\scripts\install.ps1",
             ])
             .stdin(Stdio::null());
+        if let Some(p) = proxy_url_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            let full_p = if p.contains("://") {
+                p.to_string()
+            } else {
+                format!("http://{p}")
+            };
+            ps_cmd
+                .env("HTTPS_PROXY", &full_p)
+                .env("HTTP_PROXY", &full_p)
+                .env("ALL_PROXY", &full_p)
+                .env("https_proxy", &full_p)
+                .env("http_proxy", &full_p)
+                .env("all_proxy", &full_p);
+        }
         let out = ps_cmd
             .output()
             .await
             .context("执行 scripts/install.ps1 失败")?;
         if !out.status.success() {
-            bail!(
-                "安装 Gemini-Bridge Windows 服务失败: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            bail!("安装 Gemini-Bridge Windows 服务失败: {detail}");
         }
     }
 

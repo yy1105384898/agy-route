@@ -2848,7 +2848,10 @@ async fn run_backend_loop(
                         "正在打开 PowerShell 执行官方 agy CLI 安装脚本，完成后将自动刷新状态..."
                     };
                     let _ = tx.send(BackendEvent::ToastOk(toast_init.into())).await;
+                    let data_dir_for_cli = st.data_dir().to_path_buf();
                     let res = tokio::task::spawn_blocking(move || -> Result<()> {
+                        #[cfg(not(windows))]
+                        let _ = &data_dir_for_cli;
                         #[cfg(windows)]
                         {
                             let proxy_url = norm_proxy.as_deref().map(|raw| {
@@ -2858,17 +2861,24 @@ async fn run_backend_loop(
                                     format!("http://{raw}")
                                 }
                             });
+                            let enriched_path =
+                                crate::core::gemini_bridge::build_enriched_path(&data_dir_for_cli);
                             let mut cmd = std::process::Command::new("powershell.exe");
-                            cmd.args([
-                                "-NoProfile",
-                                "-ExecutionPolicy",
-                                "Bypass",
-                                "-Command",
-                                "Write-Host '[agy-route] 正在运行 Google 官方 Antigravity CLI 安装脚本...' -ForegroundColor Cyan; \
-                                 irm https://antigravity.google/cli/install.ps1 | iex; \
-                                 Write-Host ''; Write-Host '安装流程结束，可关闭本窗口返回 agy-route。' -ForegroundColor Green; \
-                                 Start-Sleep -Seconds 2",
-                            ]);
+                            cmd.env("PATH", enriched_path)
+                                .env("NODE_USE_ENV_PROXY", "1")
+                                .args([
+                                    "-NoProfile",
+                                    "-ExecutionPolicy",
+                                    "Bypass",
+                                    "-Command",
+                                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                                     Write-Host '[agy-route] 正在运行 Google 官方 Antigravity CLI 安装脚本...' -ForegroundColor Cyan; \
+                                     $p = $env:HTTPS_PROXY; \
+                                     if ($p) { $script = Invoke-RestMethod -Uri 'https://antigravity.google/cli/install.ps1' -Proxy $p } else { $script = Invoke-RestMethod -Uri 'https://antigravity.google/cli/install.ps1' }; \
+                                     Invoke-Expression $script; \
+                                     Write-Host ''; Write-Host '安装流程结束，可关闭本窗口返回 agy-route。' -ForegroundColor Green; \
+                                     Start-Sleep -Seconds 2",
+                                ]);
                             if let Some(ref p) = proxy_url {
                                 cmd.env("HTTP_PROXY", p);
                                 cmd.env("HTTPS_PROXY", p);

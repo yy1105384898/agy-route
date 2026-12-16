@@ -192,52 +192,68 @@ pub fn detect_camoufox(settings: &AppSettings, data_dir: &Path) -> CamoufoxStatu
     }
 
     if let Some(local_data) = dirs::data_local_dir() {
-        candidates.push(
-            local_data
-                .join("camoufox")
-                .join("camoufox")
-                .join("Cache")
-                .join(camoufox_bin_name()),
-        );
+        for app_dir in ["camoucat", "camoufox"] {
+            for bin in camoufox_bin_names() {
+                candidates.push(
+                    local_data
+                        .join(app_dir)
+                        .join(app_dir)
+                        .join("Cache")
+                        .join(bin),
+                );
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        candidates.push(
-            data_dir
-                .join("camoufox")
-                .join("Camoufox.app")
-                .join("Contents")
-                .join("MacOS")
-                .join("camoufox"),
-        );
-        if let Some(cache_dir) = dirs::cache_dir() {
+        for (bundle_name, bin_name) in [("Camoucat.app", "camoucat"), ("Camoufox.app", "camoufox")] {
             candidates.push(
-                cache_dir
+                data_dir
                     .join("camoufox")
-                    .join("Camoufox.app")
+                    .join(bundle_name)
                     .join("Contents")
                     .join("MacOS")
-                    .join("camoufox"),
+                    .join(bin_name),
             );
-        }
-        candidates.push(PathBuf::from(
-            "/Applications/Camoufox.app/Contents/MacOS/camoufox",
-        ));
-        if let Some(home) = dirs::home_dir() {
+            if let Some(cache_dir) = dirs::cache_dir() {
+                for app_dir in ["camoucat", "camoufox"] {
+                    candidates.push(
+                        cache_dir
+                            .join(app_dir)
+                            .join(bundle_name)
+                            .join("Contents")
+                            .join("MacOS")
+                            .join(bin_name),
+                    );
+                }
+            }
             candidates.push(
-                home.join("Applications")
-                    .join("Camoufox.app")
+                PathBuf::from("/Applications")
+                    .join(bundle_name)
                     .join("Contents")
                     .join("MacOS")
-                    .join("camoufox"),
+                    .join(bin_name),
             );
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(
+                    home.join("Applications")
+                        .join(bundle_name)
+                        .join("Contents")
+                        .join("MacOS")
+                        .join(bin_name),
+                );
+            }
         }
     }
-    candidates.push(data_dir.join("camoufox").join(camoufox_bin_name()));
+    for bin in camoufox_bin_names() {
+        candidates.push(data_dir.join("camoufox").join(bin));
+    }
 
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            candidates.push(dir.join(camoufox_bin_name()));
+            for bin in camoufox_bin_names() {
+                candidates.push(dir.join(bin));
+            }
         }
     }
 
@@ -261,15 +277,20 @@ pub fn detect_camoufox(settings: &AppSettings, data_dir: &Path) -> CamoufoxStatu
     }
 }
 
-fn camoufox_bin_name() -> &'static str {
+/// 同时兼容上游新名 `camoucat`（v159+）与旧名 `camoufox`。
+fn camoufox_bin_names() -> &'static [&'static str] {
     #[cfg(windows)]
     {
-        "camoufox.exe"
+        &["camoucat.exe", "camoufox.exe"]
     }
     #[cfg(not(windows))]
     {
-        "camoufox"
+        &["camoucat", "camoufox"]
     }
+}
+
+fn camoufox_bin_name() -> &'static str {
+    camoufox_bin_names()[0]
 }
 
 fn read_camoufox_version(exe: &Path) -> Option<String> {
@@ -740,7 +761,7 @@ pub fn list_running_browser_profiles() -> HashSet<String> {
 
     for proc in sys.processes().values() {
         let name = proc.name().to_string_lossy().to_ascii_lowercase();
-        if !name.contains("camoufox") && !name.contains("firefox") {
+        if !name.contains("camoucat") && !name.contains("camoufox") && !name.contains("firefox") {
             continue;
         }
         let args: Vec<String> = proc
@@ -1405,17 +1426,21 @@ fn format_download_proxy_url(raw: &str) -> Option<String> {
 }
 
 fn resolve_installed_camoufox_exe_in_dir(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join(camoufox_bin_name());
-    if direct.is_file() {
-        return Some(direct);
+    for bin in camoufox_bin_names() {
+        let direct = dir.join(bin);
+        if direct.is_file() {
+            return Some(direct);
+        }
     }
-    let app_bin = dir
-        .join("Camoufox.app")
-        .join("Contents")
-        .join("MacOS")
-        .join(camoufox_bin_name());
-    if app_bin.is_file() {
-        return Some(app_bin);
+    for (bundle_name, bin_name) in [("Camoucat.app", "camoucat"), ("Camoufox.app", "camoufox")] {
+        let app_bin = dir
+            .join(bundle_name)
+            .join("Contents")
+            .join("MacOS")
+            .join(bin_name);
+        if app_bin.is_file() {
+            return Some(app_bin);
+        }
     }
     None
 }
@@ -1425,13 +1450,45 @@ fn find_camoufox_root_in_dir(dir: &Path) -> Option<PathBuf> {
         return Some(dir.to_path_buf());
     }
     let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() && resolve_installed_camoufox_exe_in_dir(&p).is_some() {
-            return Some(p);
+        if p.is_dir() {
+            if resolve_installed_camoufox_exe_in_dir(&p).is_some() {
+                return Some(p);
+            }
+            subdirs.push(p);
+        }
+    }
+    // 兼容部分发行包多嵌套一层根目录的情况
+    for sub in subdirs {
+        if let Ok(inner_entries) = std::fs::read_dir(&sub) {
+            for entry in inner_entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && resolve_installed_camoufox_exe_in_dir(&p).is_some() {
+                    return Some(p);
+                }
+            }
         }
     }
     None
+}
+
+/// 带退避重试的目录重命名（规避 Windows Defender / 索引器刚解压大目录后短暂锁文件报 `os error 5`）。
+fn rename_dir_with_retry(from: &Path, to: &Path, attempts: usize, delay: Duration) -> std::io::Result<()> {
+    let mut last_err = None;
+    for i in 0..attempts.max(1) {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if i + 1 < attempts.max(1) {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 #[cfg(windows)]
@@ -1441,21 +1498,45 @@ fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
 
     std::fs::create_dir_all(dest_dir)?;
 
-    // 优先使用 Windows 10/11 原生内置 tar.exe（极速、免加载 .NET/PowerShell）
-    let tar_res = Command::new("tar.exe")
+    let mut errs: Vec<String> = Vec::new();
+
+    // 1. 优先使用 Windows 10/11 原生内置 tar.exe（极速、免加载 .NET/PowerShell）
+    match Command::new("tar.exe")
         .creation_flags(CREATE_NO_WINDOW)
         .arg("-xf")
         .arg(zip_path)
         .arg("-C")
         .arg(dest_dir)
-        .output();
-    if let Ok(out) = tar_res {
-        if out.status.success() {
-            return Ok(());
+        .output()
+    {
+        Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            errs.push(format!("tar.exe: {msg}"));
         }
+        Err(e) => errs.push(format!("tar.exe 启动失败: {e}")),
     }
 
-    // 回退 PowerShell Expand-Archive
+    // 2. 回退 .NET ZipFile 流式解压（支持 >1GB 大 ZIP 且不挑扩展名、不爆内存）
+    let dotnet_ps = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:AGY_ZIP, $env:AGY_DEST)";
+    let _ = std::fs::remove_dir_all(dest_dir);
+    let _ = std::fs::create_dir_all(dest_dir);
+    match Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", dotnet_ps])
+        .env("AGY_ZIP", zip_path)
+        .env("AGY_DEST", dest_dir)
+        .output()
+    {
+        Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            errs.push(format!("ZipFile: {msg}"));
+        }
+        Err(e) => errs.push(format!("ZipFile 启动失败: {e}")),
+    }
+
+    // 3. 终极回退 PowerShell Expand-Archive（要求 zip_path 必须为 .zip 后缀）
     let ps = "Expand-Archive -LiteralPath $env:AGY_ZIP -DestinationPath $env:AGY_DEST -Force";
     let out = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
@@ -1466,7 +1547,8 @@ fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<()> {
         .context("调用系统解压命令失败")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("解压 Camoufox ZIP 失败: {}", err.trim());
+        errs.push(format!("Expand-Archive: {}", err.trim()));
+        bail!("解压 Camoufox/Camoucat ZIP 失败: {}", errs.join(" | "));
     }
     Ok(())
 }
@@ -1572,7 +1654,9 @@ where
 
     std::fs::create_dir_all(data_dir)?;
     let part_zip = data_dir.join("camoufox-download.zip.part");
+    let ready_zip = data_dir.join("camoufox-download.zip");
     let _ = std::fs::remove_file(&part_zip);
+    let _ = std::fs::remove_file(&ready_zip);
 
     on_progress(CamoufoxInstallProgress {
         active: true,
@@ -1618,6 +1702,10 @@ where
         bail!("下载文件体积过小（仅 {downloaded} 字节），可能被网络拦截，请检查代理后重试");
     }
 
+    // 重命名为标准 .zip 后缀，确保 PowerShell Expand-Archive 等工具均可正常识别
+    std::fs::rename(&part_zip, &ready_zip)
+        .with_context(|| format!("准备压缩包 {} 失败", ready_zip.display()))?;
+
     on_progress(CamoufoxInstallProgress {
         active: true,
         stage: "下载完成，正在解压安装内核…".into(),
@@ -1628,7 +1716,7 @@ where
 
     let staging_dir = data_dir.join("camoufox-staging");
     let _ = std::fs::remove_dir_all(&staging_dir);
-    let zip_clone = part_zip.clone();
+    let zip_clone = ready_zip.clone();
     let staging_clone = staging_dir.clone();
     let extract_res = tokio::task::spawn_blocking(move || extract_zip_archive(&zip_clone, &staging_clone))
         .await
@@ -1636,36 +1724,46 @@ where
         .and_then(|r| r);
     if let Err(e) = extract_res {
         let _ = std::fs::remove_dir_all(&staging_dir);
-        let _ = std::fs::remove_file(&part_zip);
+        let _ = std::fs::remove_file(&ready_zip);
         return Err(e);
     }
 
     let extracted_root = find_camoufox_root_in_dir(&staging_dir).ok_or_else(|| {
         let _ = std::fs::remove_dir_all(&staging_dir);
-        let _ = std::fs::remove_file(&part_zip);
-        anyhow!("解压后未找到 {}", camoufox_bin_name())
+        let _ = std::fs::remove_file(&ready_zip);
+        anyhow!(
+            "解压后未找到浏览器主程序（{}）",
+            camoufox_bin_names().join(" / ")
+        )
     })?;
 
     let target_dir = data_dir.join("camoufox");
     let backup_dir = data_dir.join("camoufox-old");
     let _ = std::fs::remove_dir_all(&backup_dir);
     if target_dir.exists() {
-        std::fs::rename(&target_dir, &backup_dir).with_context(|| {
-            format!(
-                "无法替换旧 Camoufox 目录 {}（请先关闭所有已打开的 Camoufox 窗口）",
+        if let Err(e) = rename_dir_with_retry(&target_dir, &backup_dir, 8, Duration::from_millis(400)) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_file(&ready_zip);
+            return Err(anyhow!(
+                "无法替换旧 Camoufox 目录 {}（请先关闭所有已打开的隔离浏览器窗口）: {e}",
                 target_dir.display()
-            )
-        })?;
-    }
-    if let Err(e) = std::fs::rename(&extracted_root, &target_dir) {
-        if backup_dir.exists() {
-            let _ = std::fs::rename(&backup_dir, &target_dir);
+            ));
         }
-        return Err(anyhow!("安装 Camoufox 到 {} 失败: {e}", target_dir.display()));
+    }
+    if let Err(e) = rename_dir_with_retry(&extracted_root, &target_dir, 10, Duration::from_millis(500)) {
+        if backup_dir.exists() {
+            let _ = rename_dir_with_retry(&backup_dir, &target_dir, 5, Duration::from_millis(300));
+        }
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        let _ = std::fs::remove_file(&ready_zip);
+        return Err(anyhow!(
+            "安装隔离浏览器到 {} 失败（可能被杀软短暂占用，可稍后重试）: {e}",
+            target_dir.display()
+        ));
     }
     let _ = std::fs::remove_dir_all(&staging_dir);
     let _ = std::fs::remove_dir_all(&backup_dir);
-    let _ = std::fs::remove_file(&part_zip);
+    let _ = std::fs::remove_file(&ready_zip);
 
     let exe_path = resolve_installed_camoufox_exe_in_dir(&target_dir)
         .unwrap_or_else(|| target_dir.join(camoufox_bin_name()));
@@ -1803,6 +1901,26 @@ mod tests {
         let addons = parsed["addons"].as_array().unwrap();
         assert_eq!(addons.len(), 1);
         assert!(addons[0].as_str().unwrap().contains("agy_cfx_addon_"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_camoufox_root_recognizes_both_camoucat_and_camoufox() {
+        let tmp = std::env::temp_dir().join(format!("agy_camoucat_test_{}", uuid::Uuid::new_v4()));
+        let nested_cat = tmp.join("pkg").join("camoucat-159");
+        std::fs::create_dir_all(&nested_cat).unwrap();
+        let cat_bin = if cfg!(windows) {
+            "camoucat.exe"
+        } else {
+            "camoucat"
+        };
+        std::fs::write(nested_cat.join(cat_bin), b"bin").unwrap();
+        assert_eq!(find_camoufox_root_in_dir(&tmp), Some(nested_cat.clone()));
+        assert_eq!(
+            resolve_installed_camoufox_exe_in_dir(&nested_cat),
+            Some(nested_cat.join(cat_bin))
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
