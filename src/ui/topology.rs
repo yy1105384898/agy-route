@@ -151,17 +151,42 @@ pub fn render(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("未选节点");
+        let hop_ms = ws.mihomo.hop_delay_ms;
+        let hop_failover = ws.mihomo.hop_failover_active;
+        let hop_dead = ws.mihomo.hop_alive == Some(false);
         let (badge, tone) = if !has_mihomo_hop {
             ("待选节点".to_string(), NodeTone::Warn)
-        } else if hop_ok {
-            (format!(":{MIHOMO_HOP_PORT} 在线"), NodeTone::Ok)
-        } else {
+        } else if !hop_ok {
             (format!(":{MIHOMO_HOP_PORT} 离线"), NodeTone::Err)
+        } else if hop_failover {
+            let b = match hop_ms {
+                Some(ms) => format!("暂切 · {ms}ms"),
+                None => format!("暂切 :{MIHOMO_HOP_PORT}"),
+            };
+            (b, NodeTone::Warn)
+        } else if hop_dead {
+            (format!(":{MIHOMO_HOP_PORT} · 失活"), NodeTone::Err)
+        } else if let Some(ms) = hop_ms {
+            let t = if ms < 180 {
+                NodeTone::Ok
+            } else if ms < 450 {
+                NodeTone::Warn
+            } else {
+                NodeTone::Err
+            };
+            (format!(":{MIHOMO_HOP_PORT} · {ms}ms"), t)
+        } else {
+            (format!(":{MIHOMO_HOP_PORT} 在线"), NodeTone::Ok)
+        };
+        let sub_text = if hop_failover {
+            format!("{node_name} (暂代)")
+        } else {
+            node_name.to_string()
         };
         (
             builtin_name.to_string(),
             badge,
-            node_name.to_string(),
+            sub_text,
             tone,
             false,
         )
@@ -206,10 +231,32 @@ pub fn render(
             .last_egress_ip
             .as_deref()
             .unwrap_or("待测IP");
+        let egress_ms = p
+            .mihomo_ref()
+            .and_then(|(sid, nname)| {
+                ws.mihomo
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .and_then(|s| s.nodes.iter().find(|n| n.name == nname))
+                    .and_then(|n| n.delay_ms)
+            })
+            .or(p.last_latency_ms);
         let (badge, tone) = if is_hk {
             ("已送中".to_string(), NodeTone::Err)
         } else if listening {
-            (format!(":{} 在线", p.effective_port()), NodeTone::Ok)
+            if let Some(ms) = egress_ms {
+                let t = if ms < 220 {
+                    NodeTone::Ok
+                } else if ms < 500 {
+                    NodeTone::Warn
+                } else {
+                    NodeTone::Err
+                };
+                (format!(":{} · {ms}ms", p.effective_port()), t)
+            } else {
+                (format!(":{} 在线", p.effective_port()), NodeTone::Ok)
+            }
         } else {
             (format!(":{} 待就绪", p.effective_port()), NodeTone::Warn)
         };

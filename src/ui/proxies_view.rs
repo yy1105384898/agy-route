@@ -1111,12 +1111,20 @@ fn render_bridge_card(
         .is_some_and(|c| c.eq_ignore_ascii_case("HK") || c.eq_ignore_ascii_case("CN"));
     let eff_port = p.effective_port();
     let egress_enabled = ws.settings.proxy_egress_enabled;
+    let eff_hop_sid = ws
+        .mihomo
+        .hop_sub_id
+        .as_deref()
+        .unwrap_or(ws.settings.mihomo_hop_sub_id.trim());
+    let eff_hop_name = ws
+        .mihomo
+        .hop_node_name
+        .as_deref()
+        .unwrap_or(ws.settings.mihomo_hop_node_name.trim());
     let is_active_builtin_hop = ws.settings.is_using_mihomo_hop()
         && ws.mihomo.hop_active
-        && p.mihomo_ref().is_some_and(|(sid, n)| {
-            sid == ws.settings.mihomo_hop_sub_id.trim()
-                && n == ws.settings.mihomo_hop_node_name.trim()
-        });
+        && p.mihomo_ref()
+            .is_some_and(|(sid, n)| sid == eff_hop_sid && n == eff_hop_name);
     let standby_by_egress_off = !egress_enabled && !listening && !is_active_builtin_hop;
 
     let dot_color = if !p.enabled || hk_bad {
@@ -1196,8 +1204,13 @@ fn render_bridge_card(
     let stats_text = if !p.enabled {
         "已停用".to_string()
     } else if is_active_builtin_hop && !egress_enabled {
+        let role = if ws.mihomo.hop_failover_active {
+            "暂代前置"
+        } else {
+            "全局前置"
+        };
         format!(
-            "全局前置 :{} 运行中（账号出口 :{eff_port} 待机）",
+            "{role} :{} 运行中（账号出口 :{eff_port} 待机）",
             crate::core::models::MIHOMO_HOP_PORT
         )
     } else if standby_by_egress_off {
@@ -1317,7 +1330,12 @@ fn render_bridge_card(
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(palette.status_ok)
                                     .child(format!(
-                                        "全局前置 :{}",
+                                        "{} :{}",
+                                        if ws.mihomo.hop_failover_active {
+                                            "暂代前置"
+                                        } else {
+                                            "全局前置"
+                                        },
                                         crate::core::models::MIHOMO_HOP_PORT
                                     )),
                             )
@@ -1793,12 +1811,20 @@ fn render_table_view(
             .is_some_and(|c| c.eq_ignore_ascii_case("HK") || c.eq_ignore_ascii_case("CN"));
         let eff_port = p.effective_port();
         let tbl_egress_enabled = ws.settings.proxy_egress_enabled;
+        let tbl_eff_hop_sid = ws
+            .mihomo
+            .hop_sub_id
+            .as_deref()
+            .unwrap_or(ws.settings.mihomo_hop_sub_id.trim());
+        let tbl_eff_hop_name = ws
+            .mihomo
+            .hop_node_name
+            .as_deref()
+            .unwrap_or(ws.settings.mihomo_hop_node_name.trim());
         let tbl_is_builtin_hop = ws.settings.is_using_mihomo_hop()
             && ws.mihomo.hop_active
-            && p.mihomo_ref().is_some_and(|(sid, n)| {
-                sid == ws.settings.mihomo_hop_sub_id.trim()
-                    && n == ws.settings.mihomo_hop_node_name.trim()
-            });
+            && p.mihomo_ref()
+                .is_some_and(|(sid, n)| sid == tbl_eff_hop_sid && n == tbl_eff_hop_name);
         let tbl_standby = !tbl_egress_enabled && !listening && !tbl_is_builtin_hop;
         let dot_color = if !p.enabled || hk_bad {
             palette.status_err

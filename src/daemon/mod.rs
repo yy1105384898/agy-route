@@ -52,9 +52,9 @@ use crate::core::gemini_bridge::{
     probe_bridge_endpoint, remove_bridge_workspace,
 };
 use crate::core::mihomo::{
-    MihomoSupervisor, delete_subscription_and_cleanup, disable_subscription_node_proxy,
-    download_mihomo_kernel, enable_subscription_node_as_proxy, fetch_subscription_remote,
-    set_node_dialer_override,
+    MihomoSupervisor, collect_enabled_mihomo_egress_targets, delete_subscription_and_cleanup,
+    disable_subscription_node_proxy, download_mihomo_kernel, enable_subscription_node_as_proxy,
+    fetch_subscription_remote, pick_lowest_alive_backup, set_node_dialer_override,
 };
 use crate::core::mihomo_uri::parse_subscription_content;
 use crate::core::importer::{
@@ -366,6 +366,20 @@ pub enum BackendCmd {
     },
     /// 开关「前置离线自动接管」（本机 Clash 退出后自动切入内置 Mihomo 或直连）
     SetAutoHopFailover(bool),
+    /// 开关或调整「内置全局前置定期测活」及间隔秒数
+    SetMihomoHopHealthCheck {
+        enabled: bool,
+        interval_secs: Option<u64>,
+    },
+    /// 立即执行一次内置全局前置测活（挂了立刻切最低延迟已加出口，主节点恢复则立刻切回）
+    TriggerMihomoHopHealthCheckNow,
+    /// 手动清除故障暂切状态，立即切回用户设定的手动主全局前置
+    RestorePrimaryMihomoHop,
+    /// 后台静默刷新订阅节点延迟（用于启动/切入「订阅内核」面板时自动测速并落盘，不弹提示）
+    SilentRefreshMihomoDelays {
+        sub_id: Option<String>,
+        only_enabled: bool,
+    },
     /// 从弹窗选定全局前置节点并一步到位应用（enable_egress = Some(true) 时同步开启账号出口即切入「内置免 Clash」）
     SetMihomoHopNodeAndApply {
         sub_id: String,
@@ -2040,6 +2054,14 @@ async fn run_backend_loop(
         monitor_stop_tx.subscribe(),
     );
 
+    spawn_mihomo_hop_health_monitor(
+        store.clone(),
+        bridge.clone(),
+        auto_rt.clone(),
+        evt_tx.clone(),
+        monitor_stop_tx.subscribe(),
+    );
+
     spawn_startup_update_check(
         store.clone(),
         evt_tx.clone(),
@@ -2055,6 +2077,8 @@ async fn run_backend_loop(
     let camoufox_installing = Arc::new(AtomicBool::new(false));
     let mihomo_downloading = Arc::new(AtomicBool::new(false));
     let app_updating = Arc::new(AtomicBool::new(false));
+    let silent_delay_refreshing = Arc::new(AtomicBool::new(false));
+    let hop_health_checking = Arc::new(AtomicBool::new(false));
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -4987,6 +5011,7 @@ async fn run_backend_loop(
                         // 自动把原本挂在外部跳板（如 127.0.0.1:7890）上的手动节点统一切到内置前置 :11899，彻底消除残留 7890
                         let migrated = sync_manual_proxy_hops(&st, None, Some(&hop_addr))?;
 
+                        art.mihomo.clear_hop_failover().await;
                         art.mihomo.sync_with_store(&st, &settings, false).await?;
                         br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
                             .await;
@@ -5040,6 +5065,7 @@ async fn run_backend_loop(
                 bridge
                     .set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
                     .await;
+                auto_rt.mihomo.clear_hop_failover().await;
                 let _ = auto_rt.mihomo.sync_with_store(&store, &settings, false).await;
                 if settings.proxy_egress_enabled {
                     if let Ok(proxies) = store.list_proxies() {
@@ -5401,6 +5427,128 @@ async fn run_backend_loop(
                     let _ = evt_tx.send(BackendEvent::ToastOk(msg.into())).await;
                 }
                 emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::SetMihomoHopHealthCheck {
+                enabled,
+                interval_secs,
+            } => {
+                let mut s = store.load_settings().unwrap_or_default();
+                s.mihomo_hop_health_check_enabled = enabled;
+                if let Some(secs) = interval_secs {
+                    s.mihomo_hop_health_check_interval_secs = secs.clamp(10, 300);
+                }
+                if let Err(e) = store.save_settings(&s) {
+                    let _ = evt_tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                } else {
+                    let msg = if enabled {
+                        format!(
+                            "已开启全局前置测活（每 {}s）：主节点失活自动切延迟最低的已加出口，恢复后自动切回",
+                            s.mihomo_hop_health_check_interval_secs
+                        )
+                    } else {
+                        "已关闭全局前置定期测活".to_string()
+                    };
+                    let _ = evt_tx.send(BackendEvent::ToastOk(msg)).await;
+                }
+                emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+            }
+            BackendCmd::TriggerMihomoHopHealthCheckNow => {
+                if hop_health_checking.swap(true, Ordering::SeqCst) {
+                    let _ = evt_tx
+                        .send(BackendEvent::ToastOk("前置测活正在进行中…".into()))
+                        .await;
+                    continue;
+                }
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                let flag = hop_health_checking.clone();
+                tokio::spawn(async move {
+                    let mut fail_streak: u8 = 0;
+                    let mut recover_streak: u8 = 0;
+                    let summary = run_mihomo_hop_health_check_step(
+                        &st,
+                        &br,
+                        &art,
+                        &tx,
+                        true,
+                        &mut fail_streak,
+                        &mut recover_streak,
+                    )
+                    .await;
+                    flag.store(false, Ordering::SeqCst);
+                    match summary {
+                        Ok(Some(msg)) => {
+                            let _ = tx.send(BackendEvent::ToastOk(msg)).await;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::RestorePrimaryMihomoHop => {
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    let primary_name = settings.mihomo_hop_node_name.trim().to_string();
+                    art.mihomo.clear_hop_failover().await;
+                    match art.mihomo.sync_with_store(&st, &settings, false).await {
+                        Ok(()) => {
+                            let _ = tx
+                                .send(BackendEvent::ToastOk(format!(
+                                    "已手动切回主全局前置「{}」",
+                                    if primary_name.is_empty() {
+                                        "默认前置"
+                                    } else {
+                                        &primary_name
+                                    }
+                                )))
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BackendEvent::ToastErr(e.to_string())).await;
+                        }
+                    }
+                    emit_state(&st, &br, &art, &tx).await;
+                });
+            }
+            BackendCmd::SilentRefreshMihomoDelays {
+                sub_id,
+                only_enabled,
+            } => {
+                if silent_delay_refreshing.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                let st = store.clone();
+                let br = bridge.clone();
+                let art = auto_rt.clone();
+                let tx = evt_tx.clone();
+                let flag = silent_delay_refreshing.clone();
+                tokio::spawn(async move {
+                    let settings = st.load_settings().unwrap_or_default();
+                    let targets = build_auto_delay_refresh_targets(
+                        &st,
+                        &settings,
+                        sub_id.as_deref(),
+                        only_enabled,
+                    );
+                    if !targets.is_empty() {
+                        let _ = art
+                            .mihomo
+                            .probe_nodes_delays_raw(&st, &settings, targets, true)
+                            .await;
+                        let _ = tx.send(BackendEvent::MihomoDelayTestFinished).await;
+                        emit_state(&st, &br, &art, &tx).await;
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                });
             }
             BackendCmd::SetMihomoHopNodeAndApply {
                 sub_id,
@@ -5896,6 +6044,7 @@ async fn apply_mihomo_hop_node_inner(
 
     let migrated = sync_manual_proxy_hops(st, None, Some(&hop_addr))?;
 
+    art.mihomo.clear_hop_failover().await;
     art.mihomo.sync_with_store(st, &settings, false).await?;
     br.set_ide_split_policy(IdeSplitPolicy::from_settings(&settings))
         .await;
@@ -5924,6 +6073,353 @@ async fn apply_mihomo_hop_node_inner(
     Ok(format!(
         "已将「{node_name}」设为全局前置 ({hop_addr}){mig_note}{mode_tag}"
     ))
+}
+
+/// 收集「启动 / 打开订阅内核面板自动测速」的目标节点：
+/// - 优先测「当前主/实际全局前置 + 全部已加为账号出口（且启用）的订阅节点」（通常 5-20 个，1-2 秒测完）；
+/// - 若尚未添加任何账号出口且非仅启用筛选，则回退测当前订阅（或首个订阅）的前 30 个节点。
+fn build_auto_delay_refresh_targets(
+    store: &Store,
+    settings: &AppSettings,
+    sub_id_opt: Option<&str>,
+    only_enabled: bool,
+) -> Vec<(String, String)> {
+    let subs = store.list_mihomo_subscriptions().unwrap_or_default();
+    if subs.is_empty() {
+        return Vec::new();
+    }
+    let db_proxies = store.list_proxies().unwrap_or_default();
+    let mut targets: Vec<(String, String)> = Vec::new();
+
+    if settings.has_mihomo_hop() {
+        let primary = (
+            settings.mihomo_hop_sub_id.trim().to_string(),
+            settings.mihomo_hop_node_name.trim().to_string(),
+        );
+        if subs.iter().any(|s| {
+            s.id == primary.0
+                && serde_json::from_str::<Vec<serde_json::Value>>(&s.raw_proxies_json)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|v| {
+                        v.get("name").and_then(serde_json::Value::as_str)
+                            == Some(primary.1.as_str())
+                    })
+        }) {
+            targets.push(primary);
+        }
+    }
+
+    for item in collect_enabled_mihomo_egress_targets(&subs, &db_proxies) {
+        if !targets.iter().any(|t| t == &item) {
+            targets.push(item);
+        }
+    }
+
+    if !targets.is_empty() || only_enabled {
+        return targets;
+    }
+
+    // 没有任何已加出口节点时，回退测当前/首个订阅的前 30 个节点
+    let target_sub = sub_id_opt
+        .and_then(|sid| subs.iter().find(|s| s.id == sid))
+        .or_else(|| subs.first());
+    if let Some(sub) = target_sub {
+        let raw: Vec<serde_json::Value> =
+            serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
+        for name in raw
+            .iter()
+            .filter_map(|v| v.get("name").and_then(serde_json::Value::as_str))
+            .take(30)
+        {
+            targets.push((sub.id.clone(), name.to_string()));
+        }
+    }
+    targets
+}
+
+/// 单轮内置全局前置测活状态机：
+/// - `manual == true` 时单次失败/恢复立即生效并返回反馈文案；
+/// - 后台自动巡检时采用「连续 2 次失活切延迟最低的已加出口、主节点连续 2 次恢复自动切回」防抖策略。
+async fn run_mihomo_hop_health_check_step(
+    store: &Store,
+    bridge: &BridgeManager,
+    auto_rt: &Arc<AutoSwitchRuntime>,
+    evt_tx: &Sender<BackendEvent>,
+    manual: bool,
+    active_fail_streak: &mut u8,
+    primary_recover_streak: &mut u8,
+) -> Result<Option<String>> {
+    let settings = store.load_settings().unwrap_or_default();
+    if !settings.is_using_mihomo_hop() || !settings.has_mihomo_hop() {
+        if manual {
+            anyhow::bail!("当前未启用内置全局前置（:11899），无需测活");
+        }
+        return Ok(None);
+    }
+
+    let primary = (
+        settings.mihomo_hop_sub_id.trim().to_string(),
+        settings.mihomo_hop_node_name.trim().to_string(),
+    );
+    let override_now = auto_rt.mihomo.hop_failover_override().await;
+    let active = override_now.clone().unwrap_or_else(|| primary.clone());
+    let in_failover = active != primary;
+
+    let mut probe_list = vec![active.clone()];
+    if in_failover {
+        probe_list.push(primary.clone());
+    }
+
+    let results = auto_rt
+        .mihomo
+        .probe_nodes_delays_raw(store, &settings, probe_list, manual)
+        .await?;
+
+    let active_delay = results.get(&active).copied().flatten().filter(|&d| d > 0);
+    let primary_delay = results.get(&primary).copied().flatten().filter(|&d| d > 0);
+    let threshold: u8 = if manual { 1 } else { 2 };
+
+    // 1. 若当前处于故障暂切态，先优先检查手动主节点是否已恢复
+    if in_failover {
+        if let Some(p_ms) = primary_delay {
+            *primary_recover_streak = primary_recover_streak.saturating_add(1);
+            if *primary_recover_streak >= threshold {
+                *primary_recover_streak = 0;
+                *active_fail_streak = 0;
+                auto_rt.mihomo.clear_hop_failover().await;
+                auto_rt.mihomo.sync_with_store(store, &settings, false).await?;
+                auto_rt.mihomo.record_hop_health_check(true, None).await;
+                let msg = format!(
+                    "全局前置主节点「{}」已恢复（{p_ms}ms），已自动切回",
+                    primary.1
+                );
+                if !manual {
+                    let _ = evt_tx.send(BackendEvent::ToastOk(msg.clone())).await;
+                    emit_state(store, bridge, auto_rt, evt_tx).await;
+                }
+                return Ok(Some(msg));
+            }
+        } else {
+            *primary_recover_streak = 0;
+        }
+    }
+
+    // 2. 当前承载 :11899 的节点存活
+    if let Some(a_ms) = active_delay {
+        *active_fail_streak = 0;
+        auto_rt.mihomo.record_hop_health_check(true, None).await;
+        if !manual {
+            emit_state(store, bridge, auto_rt, evt_tx).await;
+            return Ok(None);
+        }
+        return Ok(Some(if in_failover {
+            format!(
+                "暂代前置「{}」测活正常（{a_ms}ms）；主节点「{}」仍未恢复",
+                active.1, primary.1
+            )
+        } else {
+            format!("全局前置「{}」测活正常（{a_ms}ms）", active.1)
+        }));
+    }
+
+    // 3. 当前承载 :11899 的节点本次失活
+    *active_fail_streak = active_fail_streak.saturating_add(1);
+    if *active_fail_streak < threshold {
+        let note = format!(
+            "节点「{}」单次测活超时，等待下轮复检确认",
+            active.1
+        );
+        auto_rt.mihomo.record_hop_health_check(false, Some(note)).await;
+        emit_state(store, bridge, auto_rt, evt_tx).await;
+        return Ok(None);
+    }
+
+    *active_fail_streak = 0;
+    *primary_recover_streak = 0;
+
+    // 4. 并发测活「其他已加为账号出口且启用的订阅节点」，选延迟最低者顶上
+    let subs = store.list_mihomo_subscriptions().unwrap_or_default();
+    let db_proxies = store.list_proxies().unwrap_or_default();
+    let all_egress = collect_enabled_mihomo_egress_targets(&subs, &db_proxies);
+    let backup_pool: Vec<(String, String)> = all_egress
+        .into_iter()
+        .filter(|c| c != &primary && c != &active)
+        .collect();
+
+    if backup_pool.is_empty() {
+        let reason = format!(
+            "全局前置「{}」测活失活，但暂无其他已加为账号出口的备用节点",
+            active.1
+        );
+        auto_rt
+            .mihomo
+            .record_hop_health_check(false, Some(reason.clone()))
+            .await;
+        if !manual {
+            emit_state(store, bridge, auto_rt, evt_tx).await;
+            return Ok(None);
+        }
+        return Ok(Some(reason));
+    }
+
+    let backup_results = auto_rt
+        .mihomo
+        .probe_nodes_delays_raw(store, &settings, backup_pool.clone(), false)
+        .await?;
+    let picked = pick_lowest_alive_backup(&backup_pool, &backup_results, &[&primary, &active]);
+
+    if let Some(((bk_sid, bk_name), bk_ms)) = picked {
+        let reason = format!(
+            "主前置「{}」失活，已暂切至「{}」({bk_ms}ms)，主节点恢复后自动切回",
+            primary.1, bk_name
+        );
+        auto_rt
+            .mihomo
+            .set_hop_failover_override(Some((bk_sid, bk_name.clone())), Some(reason.clone()))
+            .await;
+        auto_rt.mihomo.sync_with_store(store, &settings, false).await?;
+        auto_rt
+            .mihomo
+            .record_hop_health_check(true, Some(reason))
+            .await;
+        let toast = format!(
+            "全局前置「{}」失活，已自动暂切至备用出口「{bk_name}」({bk_ms}ms)",
+            active.1
+        );
+        if !manual {
+            let _ = evt_tx.send(BackendEvent::ToastOk(toast.clone())).await;
+            emit_state(store, bridge, auto_rt, evt_tx).await;
+        }
+        Ok(Some(toast))
+    } else {
+        let reason = format!(
+            "全局前置「{}」失活，且其余 {} 个已加账号出口均未测通",
+            active.1,
+            backup_pool.len()
+        );
+        auto_rt
+            .mihomo
+            .record_hop_health_check(false, Some(reason.clone()))
+            .await;
+        if !manual {
+            emit_state(store, bridge, auto_rt, evt_tx).await;
+            return Ok(None);
+        }
+        Ok(Some(reason))
+    }
+}
+
+/// 后台内置全局前置定期测活与启动静默测速守护协程：
+/// 1. 启动 3 秒后静默测一次「全局前置 + 全部已加账号出口节点」并持久化落盘；
+/// 2. 按 `mihomo_hop_health_check_interval_secs` 定期测活内置全局前置，挂了自动切延迟最低的已加出口，主节点恢复连续 2 次后自动切回。
+fn spawn_mihomo_hop_health_monitor(
+    store: Store,
+    bridge: BridgeManager,
+    auto_rt: Arc<AutoSwitchRuntime>,
+    evt_tx: Sender<BackendEvent>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        // 启动 3 秒后静默测一次已加出口节点，确保打开界面和拓扑图立刻看到最新延迟
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+        if *stop_rx.borrow() {
+            return;
+        }
+        if let Ok(settings) = store.load_settings() {
+            let targets = build_auto_delay_refresh_targets(&store, &settings, None, false);
+            if !targets.is_empty() {
+                let snap = auto_rt.mihomo.snapshot(&store, &settings).await;
+                if snap.kernel_available && (snap.running || settings.is_using_mihomo_hop()) {
+                    if let Ok(res) = auto_rt
+                        .mihomo
+                        .probe_nodes_delays_raw(&store, &settings, targets, false)
+                        .await
+                    {
+                        if settings.is_using_mihomo_hop() && settings.has_mihomo_hop() {
+                            let primary = (
+                                settings.mihomo_hop_sub_id.trim().to_string(),
+                                settings.mihomo_hop_node_name.trim().to_string(),
+                            );
+                            if let Some(opt_ms) = res.get(&primary) {
+                                auto_rt
+                                    .mihomo
+                                    .record_hop_health_check(opt_ms.is_some(), None)
+                                    .await;
+                            }
+                        }
+                        emit_state(&store, &bridge, &auto_rt, &evt_tx).await;
+                    }
+                }
+            }
+        }
+
+        let mut active_fail_streak: u8 = 0;
+        let mut primary_recover_streak: u8 = 0;
+        let mut last_primary: Option<(String, String)> = None;
+        let mut elapsed_secs: u64 = 0;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            if *stop_rx.borrow() {
+                break;
+            }
+            elapsed_secs = elapsed_secs.saturating_add(5);
+
+            let Ok(settings) = store.load_settings() else {
+                continue;
+            };
+            let interval = settings.mihomo_hop_health_check_interval_secs.clamp(10, 300);
+            if elapsed_secs < interval {
+                continue;
+            }
+            elapsed_secs = 0;
+
+            if !settings.mihomo_hop_health_check_enabled
+                || !settings.is_using_mihomo_hop()
+                || !settings.has_mihomo_hop()
+            {
+                active_fail_streak = 0;
+                primary_recover_streak = 0;
+                continue;
+            }
+
+            let cur_primary = (
+                settings.mihomo_hop_sub_id.trim().to_string(),
+                settings.mihomo_hop_node_name.trim().to_string(),
+            );
+            if last_primary.as_ref() != Some(&cur_primary) {
+                last_primary = Some(cur_primary);
+                active_fail_streak = 0;
+                primary_recover_streak = 0;
+            }
+
+            let _ = run_mihomo_hop_health_check_step(
+                &store,
+                &bridge,
+                &auto_rt,
+                &evt_tx,
+                false,
+                &mut active_fail_streak,
+                &mut primary_recover_streak,
+            )
+            .await;
+        }
+    });
 }
 
 /// 后台 3 秒前置跳板离线自动接管守护循环（窗口最小化至托盘时同样生效）：

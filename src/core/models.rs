@@ -48,8 +48,10 @@ pub const BUILTIN_GITHUB_MIRRORS: &[(&str, &str)] = &[
 ];
 /// 仅使用官方原站下载（禁用第三方镜像加速）的设置哨兵值
 pub const GITHUB_MIRROR_MODE_DIRECT: &str = "direct";
+/// 全局内置前置定期测活默认间隔（秒）
+pub const DEFAULT_MIHOMO_HOP_HEALTH_CHECK_INTERVAL_SECS: u64 = 30;
 /// 当前二开构建号（格式 `YYYYMMDD-NN`，用于同 semver 下的增量二开发布精准比对）
-pub const APP_BUILD_ID: &str = "20261216-05";
+pub const APP_BUILD_ID: &str = "20261217-01";
 /// 内嵌 Mihomo 为已启用节点分配的内部 SOCKS5 listener 端口段（供现有 :109XX 桥接接入）
 pub const MIHOMO_LISTENER_PORT_MIN: u16 = 11900;
 pub const MIHOMO_LISTENER_PORT_MAX: u16 = 11999;
@@ -821,6 +823,10 @@ fn default_proxy_kernel_engine() -> String {
     "singbox".to_string()
 }
 
+fn default_mihomo_hop_health_check_interval_secs() -> u64 {
+    DEFAULT_MIHOMO_HOP_HEALTH_CHECK_INTERVAL_SECS
+}
+
 fn default_gemini_bridge_ssh_port() -> u16 {
     DEFAULT_GEMINI_BRIDGE_SSH_PORT
 }
@@ -1022,6 +1028,12 @@ pub struct AppSettings {
     /// 前置跳板离线自动接管（检测到外部本机代理如 Clash 7890 退出后，自动切入内置前置或直连，防止反重力断网重启）
     #[serde(default = "default_true")]
     pub auto_hop_failover: bool,
+    /// 内置全局前置 (:11899) 自动测活开关（主节点失活自动切其他已加为账号出口的节点，主节点恢复后自动切回）
+    #[serde(default = "default_true")]
+    pub mihomo_hop_health_check_enabled: bool,
+    /// 内置全局前置测活间隔秒数（默认 30s，范围 10..=300）
+    #[serde(default = "default_mihomo_hop_health_check_interval_secs")]
+    pub mihomo_hop_health_check_interval_secs: u64,
     /// 启动后静默联网检查新版本（延迟 15 秒，不阻塞冷启动）
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
@@ -1123,6 +1135,8 @@ impl Default for AppSettings {
             mihomo_hop_sub_id: String::new(),
             mihomo_hop_node_name: String::new(),
             auto_hop_failover: true,
+            mihomo_hop_health_check_enabled: true,
+            mihomo_hop_health_check_interval_secs: DEFAULT_MIHOMO_HOP_HEALTH_CHECK_INTERVAL_SECS,
             auto_check_update: true,
             update_feed_url: default_update_feed_url(),
             github_download_mirror: String::new(),
@@ -1323,9 +1337,12 @@ pub struct MihomoNodeSummary {
     /// 最近经 Mihomo REST API 测得的延迟（ms）
     #[serde(default)]
     pub delay_ms: Option<u64>,
-    /// 该节点是否已被选为「内置前置跳板」(`127.0.0.1:11899`)
+    /// 该节点是否当前实际承载「内置前置跳板」(`127.0.0.1:11899`)
     #[serde(default)]
     pub is_hop_node: bool,
+    /// 该节点是否为用户手动设定的「主全局前置」节点（故障暂切备用时仍保留标识，主节点恢复后自动切回）
+    #[serde(default)]
+    pub is_primary_hop_node: bool,
 }
 
 /// 供 UI 展示的单条订阅脱敏摘要（隐藏订阅 URL 中的敏感查询串/令牌）。
@@ -1370,15 +1387,41 @@ pub struct MihomoStatusSnapshot {
     pub control_port: Option<u16>,
     pub active_listeners: usize,
     pub total_proxies_loaded: usize,
-    /// 内置前置端口 (:11899) 当前是否在运行中的 Mihomo 内核中激活监听
+    /// 内置前置端口 (:11899) 当前是否在运行中的内核中激活监听
     #[serde(default)]
     pub hop_active: bool,
     #[serde(default)]
     pub hop_port: Option<u16>,
+    /// 当前实际承载 `:11899` 的订阅 ID（正常态=主节点，暂切态=顶上的备用已加出口节点）
     #[serde(default)]
     pub hop_sub_id: Option<String>,
+    /// 当前实际承载 `:11899` 的节点名称
     #[serde(default)]
     pub hop_node_name: Option<String>,
+    /// 用户手动设定的主全局前置订阅 ID
+    #[serde(default)]
+    pub hop_primary_sub_id: Option<String>,
+    /// 用户手动设定的主全局前置节点名称
+    #[serde(default)]
+    pub hop_primary_node_name: Option<String>,
+    /// 当前是否正处于「主节点失活、已自动暂切至备用出口」状态
+    #[serde(default)]
+    pub hop_failover_active: bool,
+    /// 当前实际承载 `:11899` 节点的最新测活延迟（ms）
+    #[serde(default)]
+    pub hop_delay_ms: Option<u64>,
+    /// 手动主前置节点的最新测活延迟（ms，`None` 表示未测或失活）
+    #[serde(default)]
+    pub hop_primary_delay_ms: Option<u64>,
+    /// 当前承载 `:11899` 节点最新测活是否存活（`None`=未测）
+    #[serde(default)]
+    pub hop_alive: Option<bool>,
+    /// 上次前置测活时间戳（Unix 秒）
+    #[serde(default)]
+    pub hop_last_check_at: Option<i64>,
+    /// 最近一次测活暂切或异常说明
+    #[serde(default)]
+    pub hop_failover_reason: Option<String>,
     pub downloading: bool,
     pub last_error: Option<String>,
     pub recent_logs: Vec<String>,

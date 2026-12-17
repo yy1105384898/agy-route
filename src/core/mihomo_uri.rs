@@ -168,6 +168,7 @@ pub fn build_node_summaries(
     db_proxies: &[ProxyNode],
     delays: &HashMap<String, u64>,
     hop_node_name: Option<&str>,
+    primary_hop_node_name: Option<&str>,
 ) -> Vec<MihomoNodeSummary> {
     let raw_list: Vec<Value> = serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
     let valid_names: HashSet<String> = raw_list
@@ -241,6 +242,7 @@ pub fn build_node_summaries(
             mihomo_listener_port: linked.and_then(|p| p.mihomo_listener_port()),
             delay_ms: delays.get(&rname).copied(),
             is_hop_node: hop_node_name.is_some_and(|hn| hn == name),
+            is_primary_hop_node: primary_hop_node_name.is_some_and(|hn| hn == name),
         });
     }
     out

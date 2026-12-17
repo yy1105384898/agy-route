@@ -453,6 +453,8 @@ pub struct Workspace {
     pub mihomo_search_query: String,
     pub mihomo_selected_sub_id: Option<String>,
     pub mihomo_only_enabled: bool,
+    pub mihomo_sort_by_delay: bool,
+    pub last_mihomo_panel_refresh: Option<std::time::Instant>,
     pub mihomo_logs_expanded: bool,
     pub mihomo_delay_testing: bool,
     pub network_topology_expanded: bool,
@@ -678,6 +680,8 @@ impl Workspace {
             mihomo_search_query: String::new(),
             mihomo_selected_sub_id: None,
             mihomo_only_enabled: false,
+            mihomo_sort_by_delay: true,
+            last_mihomo_panel_refresh: None,
             mihomo_logs_expanded: false,
             mihomo_delay_testing: false,
             network_topology_expanded: false,
@@ -2537,6 +2541,19 @@ impl Workspace {
             }
             if tab == NavTab::Events {
                 self.send_cmd(BackendCmd::RefreshLiveTelemetry);
+            }
+            if tab == NavTab::Mihomo {
+                let can_refresh = self
+                    .last_mihomo_panel_refresh
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(8));
+                if can_refresh && self.mihomo.kernel_available && !self.mihomo.subscriptions.is_empty()
+                {
+                    self.last_mihomo_panel_refresh = Some(std::time::Instant::now());
+                    self.send_cmd(BackendCmd::SilentRefreshMihomoDelays {
+                        sub_id: self.mihomo_selected_sub_id.clone(),
+                        only_enabled: self.mihomo_only_enabled,
+                    });
+                }
             }
             cx.notify();
         }

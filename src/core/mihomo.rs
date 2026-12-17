@@ -814,9 +814,15 @@ struct MihomoInner {
     skipped_nodes_count: usize,
     active_listeners: usize,
     hop_active: bool,
+    /// 全局前置测活故障转移覆盖（Some((sub_id, node_name)) 表示当前已暂切到该备用已加出口节点，不修改用户手动主配置）
+    hop_failover_override: Option<(String, String)>,
+    hop_alive: Option<bool>,
+    hop_last_check_at: Option<i64>,
+    hop_failover_reason: Option<String>,
     downloading: bool,
     last_error: Option<String>,
     delays: HashMap<String, u64>,
+    delays_loaded_from_disk: bool,
     logs: Arc<Mutex<VecDeque<String>>>,
     cached_kernel_version: Option<(PathBuf, Option<String>)>,
     cached_singbox_version: Option<(PathBuf, Option<String>)>,
@@ -837,9 +843,14 @@ impl Default for MihomoInner {
             skipped_nodes_count: 0,
             active_listeners: 0,
             hop_active: false,
+            hop_failover_override: None,
+            hop_alive: None,
+            hop_last_check_at: None,
+            hop_failover_reason: None,
             downloading: false,
             last_error: None,
             delays: HashMap::new(),
+            delays_loaded_from_disk: false,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MIHOMO_LOGS))),
             cached_kernel_version: None,
             cached_singbox_version: None,
@@ -847,6 +858,77 @@ impl Default for MihomoInner {
             job: None,
         }
     }
+}
+
+fn delays_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("mihomo-delays.json")
+}
+
+pub fn load_persisted_delays(data_dir: &Path) -> HashMap<String, u64> {
+    let path = delays_cache_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, u64>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, ms)| *ms > 0)
+        .collect()
+}
+
+pub fn save_persisted_delays(data_dir: &Path, delays: &HashMap<String, u64>) {
+    let path = delays_cache_path(data_dir);
+    if let Ok(bytes) = serde_json::to_vec_pretty(delays) {
+        let _ = crate::core::keyring_win::atomic_write(&path, &bytes);
+    }
+}
+
+/// 收集所有「已加为账号出口且启用」且在当前订阅中真实存在的节点 `(sub_id, node_name)`（去重、保持稳定顺序）。
+pub fn collect_enabled_mihomo_egress_targets(
+    subs: &[MihomoSubscription],
+    db_proxies: &[ProxyNode],
+) -> Vec<(String, String)> {
+    let mut valid_set: HashSet<(String, String)> = HashSet::new();
+    for sub in subs {
+        let nodes: Vec<Value> = serde_json::from_str(&sub.raw_proxies_json).unwrap_or_default();
+        for n in nodes
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+        {
+            valid_set.insert((sub.id.clone(), n.to_string()));
+        }
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for p in db_proxies {
+        if !p.enabled {
+            continue;
+        }
+        let Some((sid, nname)) = p.mihomo_ref() else {
+            continue;
+        };
+        let key = (sid.to_string(), nname.to_string());
+        if valid_set.contains(&key) && seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// 从实测延迟结果中挑出延迟最低且存活的最佳备用节点（排除当前节点与主节点）。
+pub fn pick_lowest_alive_backup(
+    candidates: &[(String, String)],
+    results: &HashMap<(String, String), Option<u64>>,
+    exclude: &[&(String, String)],
+) -> Option<((String, String), u64)> {
+    candidates
+        .iter()
+        .filter(|c| !exclude.iter().any(|ex| *ex == *c))
+        .filter_map(|c| {
+            let ms = results.get(c).copied().flatten().filter(|&d| d > 0)?;
+            Some((c.clone(), ms))
+        })
+        .min_by_key(|(_, ms)| *ms)
 }
 
 /// 线程安全、支持热重载与懒启动的受管 Mihomo 子进程管理器。
@@ -874,6 +956,55 @@ impl MihomoSupervisor {
         let mut g = self.inner.lock().await;
         g.cached_kernel_version = None;
         g.cached_singbox_version = None;
+    }
+
+    pub async fn hop_failover_override(&self) -> Option<(String, String)> {
+        let g = self.inner.lock().await;
+        g.hop_failover_override.clone()
+    }
+
+    pub async fn set_hop_failover_override(
+        &self,
+        target: Option<(String, String)>,
+        reason: Option<String>,
+    ) {
+        let mut g = self.inner.lock().await;
+        g.hop_failover_override = target;
+        g.hop_failover_reason = reason;
+    }
+
+    pub async fn clear_hop_failover(&self) {
+        let mut g = self.inner.lock().await;
+        g.hop_failover_override = None;
+        g.hop_failover_reason = None;
+        g.hop_alive = None;
+    }
+
+    pub async fn record_hop_health_check(&self, alive: bool, reason: Option<String>) {
+        let mut g = self.inner.lock().await;
+        g.hop_alive = Some(alive);
+        g.hop_last_check_at = Some(chrono::Utc::now().timestamp());
+        if reason.is_some() || (alive && g.hop_failover_override.is_none()) {
+            g.hop_failover_reason = reason;
+        }
+    }
+
+    pub async fn ensure_delays_loaded(&self, data_dir: &Path) {
+        let need_load = {
+            let g = self.inner.lock().await;
+            !g.delays_loaded_from_disk
+        };
+        if !need_load {
+            return;
+        }
+        let disk = load_persisted_delays(data_dir);
+        let mut g = self.inner.lock().await;
+        if !g.delays_loaded_from_disk {
+            for (k, v) in disk {
+                g.delays.entry(k).or_insert(v);
+            }
+            g.delays_loaded_from_disk = true;
+        }
     }
 
     /// 停止运行中的受管 Mihomo 子进程并释放监听端口。
@@ -936,14 +1067,50 @@ impl MihomoSupervisor {
         let has_enabled_mihomo_proxy =
             settings.proxy_egress_enabled && proxies.iter().any(|p| p.enabled && p.is_mihomo());
         let want_hop = settings.is_using_mihomo_hop() && settings.has_mihomo_hop();
-        let hop_target: Option<(&str, &str)> = if want_hop {
+        let primary_hop_pair: Option<(String, String)> = if want_hop {
             Some((
-                settings.mihomo_hop_sub_id.trim(),
-                settings.mihomo_hop_node_name.trim(),
+                settings.mihomo_hop_sub_id.trim().to_string(),
+                settings.mihomo_hop_node_name.trim().to_string(),
             ))
         } else {
             None
         };
+        let effective_hop_pair: Option<(String, String)> = if let Some(primary) = primary_hop_pair {
+            let ov = {
+                let g = self.inner.lock().await;
+                g.hop_failover_override.clone()
+            };
+            if let Some((ov_sid, ov_name)) = ov {
+                let ov_exists = subs.iter().any(|sub| {
+                    sub.id == ov_sid
+                        && serde_json::from_str::<Vec<Value>>(&sub.raw_proxies_json)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|v| v.get("name").and_then(Value::as_str) == Some(ov_name.as_str()))
+                });
+                if ov_exists && (ov_sid != primary.0 || ov_name != primary.1) {
+                    Some((ov_sid, ov_name))
+                } else {
+                    let mut g = self.inner.lock().await;
+                    g.hop_failover_override = None;
+                    if !ov_exists {
+                        g.hop_failover_reason = None;
+                    }
+                    Some(primary)
+                }
+            } else {
+                Some(primary)
+            }
+        } else {
+            let mut g = self.inner.lock().await;
+            g.hop_failover_override = None;
+            g.hop_failover_reason = None;
+            g.hop_alive = None;
+            None
+        };
+        let hop_target: Option<(&str, &str)> = effective_hop_pair
+            .as_ref()
+            .map(|(sid, name)| (sid.as_str(), name.as_str()));
 
         let use_singbox = settings.is_singbox_engine();
         let target_engine = if use_singbox { "singbox" } else { "mihomo" };
@@ -1206,24 +1373,31 @@ impl MihomoSupervisor {
         self.test_nodes_delays(store, settings, targets).await
     }
 
-    /// 对指定 `(sub_id, node_name)` 列表并发测速（12 并发限流）；列表为空时自动测试全部订阅节点。
-    pub async fn test_nodes_delays(
+    /// 对指定 `(sub_id, node_name)` 列表经内嵌双核 REST API 并发测活/测速，返回每节点结果并同步更新内存与持久化延迟缓存。
+    pub async fn probe_nodes_delays_raw(
         &self,
         store: &Store,
         settings: &AppSettings,
         targets: Vec<(String, String)>,
-    ) -> Result<(usize, usize)> {
-        self.sync_with_store(store, settings, true).await?;
+        ensure_running: bool,
+    ) -> Result<HashMap<(String, String), Option<u64>>> {
+        self.ensure_delays_loaded(store.data_dir()).await;
+        if ensure_running {
+            self.sync_with_store(store, settings, true).await?;
+        }
 
         let (ctrl_port, secret) = {
-            let g = self.inner.lock().await;
+            let mut g = self.inner.lock().await;
+            if !Self::is_child_alive_locked(&mut g) {
+                bail!("内嵌 {} 内核未运行", settings.active_kernel_display_name());
+            }
             let Some(p) = g.control_port else {
                 bail!("内嵌 {} 内核未就绪", settings.active_kernel_display_name());
             };
             (p, g.secret.clone())
         };
 
-        let runtime_names: Vec<String> = if targets.is_empty() {
+        let pairs: Vec<((String, String), String)> = if targets.is_empty() {
             let subs = store.list_mihomo_subscriptions().unwrap_or_default();
             let mut out = Vec::new();
             for sub in subs {
@@ -1233,7 +1407,8 @@ impl MihomoSupervisor {
                     .iter()
                     .filter_map(|v| v.get("name").and_then(Value::as_str))
                 {
-                    out.push(runtime_proxy_name(&sub.id, n));
+                    let rname = runtime_proxy_name(&sub.id, n);
+                    out.push(((sub.id.clone(), n.to_string()), rname));
                 }
             }
             out
@@ -1243,22 +1418,21 @@ impl MihomoSupervisor {
             for (sid, name) in targets {
                 let rname = runtime_proxy_name(&sid, &name);
                 if seen.insert(rname.clone()) {
-                    out.push(rname);
+                    out.push(((sid, name), rname));
                 }
             }
             out
         };
 
-        let total = runtime_names.len();
-        if total == 0 {
-            return Ok((0, 0));
+        if pairs.is_empty() {
+            return Ok(HashMap::new());
         }
 
         let client = build_local_api_client(8)?;
         let sem = Arc::new(Semaphore::new(12));
-        let mut handles = Vec::with_capacity(total);
+        let mut handles = Vec::with_capacity(pairs.len());
 
-        for rname in runtime_names {
+        for (key, rname) in pairs {
             let sem_c = sem.clone();
             let cli_c = client.clone();
             let sec_c = secret.clone();
@@ -1276,26 +1450,24 @@ impl MihomoSupervisor {
                     .await
                     .ok()?;
                 if !resp.status().is_success() {
-                    return Some((rname, None));
+                    return Some((key, rname, None));
                 }
                 let body: Value = resp.json().await.ok()?;
                 let delay = body.get("delay").and_then(Value::as_u64).filter(|&d| d > 0);
-                Some((rname, delay))
+                Some((key, rname, delay))
             }));
         }
 
-        let mut ok_cnt = 0usize;
-        let mut updates: Vec<(String, Option<u64>)> = Vec::with_capacity(total);
+        let mut results: HashMap<(String, String), Option<u64>> = HashMap::new();
+        let mut updates: Vec<(String, Option<u64>)> = Vec::new();
         for h in handles {
-            if let Ok(Some(pair)) = h.await {
-                if pair.1.is_some() {
-                    ok_cnt += 1;
-                }
-                updates.push(pair);
+            if let Ok(Some((key, rname, delay_opt))) = h.await {
+                results.insert(key, delay_opt);
+                updates.push((rname, delay_opt));
             }
         }
 
-        {
+        let snapshot_delays = {
             let mut g = self.inner.lock().await;
             for (rname, delay_opt) in updates {
                 match delay_opt {
@@ -1307,8 +1479,25 @@ impl MihomoSupervisor {
                     }
                 }
             }
-        }
+            g.delays.clone()
+        };
+        save_persisted_delays(store.data_dir(), &snapshot_delays);
 
+        Ok(results)
+    }
+
+    /// 对指定 `(sub_id, node_name)` 列表并发测速（12 并发限流）；列表为空时自动测试全部订阅节点。
+    pub async fn test_nodes_delays(
+        &self,
+        store: &Store,
+        settings: &AppSettings,
+        targets: Vec<(String, String)>,
+    ) -> Result<(usize, usize)> {
+        let results = self
+            .probe_nodes_delays_raw(store, settings, targets, true)
+            .await?;
+        let total = results.len();
+        let ok_cnt = results.values().filter(|v| v.is_some()).count();
         Ok((ok_cnt, total))
     }
 
@@ -1363,6 +1552,8 @@ impl MihomoSupervisor {
             (None, _) => None,
         };
 
+        self.ensure_delays_loaded(store.data_dir()).await;
+
         let subs = store.list_mihomo_subscriptions().unwrap_or_default();
         let db_proxies = store.list_proxies().unwrap_or_default();
 
@@ -1374,6 +1565,10 @@ impl MihomoSupervisor {
             total_proxies_loaded,
             skipped_nodes_count,
             hop_active,
+            hop_override,
+            hop_alive,
+            hop_last_check_at,
+            hop_failover_reason,
             downloading,
             last_error,
             delays,
@@ -1390,6 +1585,10 @@ impl MihomoSupervisor {
                 g.total_proxies_loaded,
                 g.skipped_nodes_count,
                 alive && g.hop_active,
+                g.hop_failover_override.clone(),
+                g.hop_alive,
+                g.hop_last_check_at,
+                g.hop_failover_reason.clone(),
                 g.downloading,
                 g.last_error.clone(),
                 g.delays.clone(),
@@ -1397,15 +1596,40 @@ impl MihomoSupervisor {
             )
         };
 
-        let hop_sub_id_opt = if settings.has_mihomo_hop() {
+        let hop_primary_sub_id = if settings.has_mihomo_hop() {
             Some(settings.mihomo_hop_sub_id.trim().to_string())
         } else {
             None
         };
-        let hop_node_name_opt = if settings.has_mihomo_hop() {
+        let hop_primary_node_name = if settings.has_mihomo_hop() {
             Some(settings.mihomo_hop_node_name.trim().to_string())
         } else {
             None
+        };
+
+        let hop_failover_active = settings.is_using_mihomo_hop()
+            && hop_primary_sub_id.is_some()
+            && hop_override.as_ref().is_some_and(|(os, on)| {
+                hop_primary_sub_id.as_deref() != Some(os.as_str())
+                    || hop_primary_node_name.as_deref() != Some(on.as_str())
+            });
+
+        let (hop_sub_id_opt, hop_node_name_opt) = if hop_failover_active {
+            match hop_override {
+                Some((os, on)) => (Some(os), Some(on)),
+                None => (hop_primary_sub_id.clone(), hop_primary_node_name.clone()),
+            }
+        } else {
+            (hop_primary_sub_id.clone(), hop_primary_node_name.clone())
+        };
+
+        let hop_delay_ms = match (&hop_sub_id_opt, &hop_node_name_opt) {
+            (Some(sid), Some(nn)) => delays.get(&runtime_proxy_name(sid, nn)).copied(),
+            _ => None,
+        };
+        let hop_primary_delay_ms = match (&hop_primary_sub_id, &hop_primary_node_name) {
+            (Some(sid), Some(nn)) => delays.get(&runtime_proxy_name(sid, nn)).copied(),
+            _ => None,
         };
 
         let sub_summaries: Vec<MihomoSubscriptionSummary> = subs
@@ -1415,7 +1639,17 @@ impl MihomoSupervisor {
                     .as_deref()
                     .filter(|sid| *sid == sub.id)
                     .and(hop_node_name_opt.as_deref());
-                let nodes = build_node_summaries(sub, &db_proxies, &delays, hop_name_for_sub);
+                let primary_name_for_sub = hop_primary_sub_id
+                    .as_deref()
+                    .filter(|sid| *sid == sub.id)
+                    .and(hop_primary_node_name.as_deref());
+                let nodes = build_node_summaries(
+                    sub,
+                    &db_proxies,
+                    &delays,
+                    hop_name_for_sub,
+                    primary_name_for_sub,
+                );
                 let enabled_node_count = nodes.iter().filter(|n| n.enabled_proxy_id.is_some()).count();
                 MihomoSubscriptionSummary {
                     id: sub.id.clone(),
@@ -1467,6 +1701,14 @@ impl MihomoSupervisor {
             hop_port: if hop_active { Some(MIHOMO_HOP_PORT) } else { None },
             hop_sub_id: hop_sub_id_opt,
             hop_node_name: hop_node_name_opt,
+            hop_primary_sub_id,
+            hop_primary_node_name,
+            hop_failover_active,
+            hop_delay_ms,
+            hop_primary_delay_ms,
+            hop_alive,
+            hop_last_check_at,
+            hop_failover_reason,
             downloading,
             last_error,
             recent_logs: logs,
@@ -1830,6 +2072,40 @@ mod tests {
         assert!(
             StdTcpListener::bind(("127.0.0.1", port)).is_ok(),
             "返回的本地控制端口 {port} 应当可绑定"
+        );
+    }
+
+    #[test]
+    fn persisted_delays_roundtrip_and_backup_selection_work() {
+        let tmp = std::env::temp_dir().join(format!("ag_delays_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut map = HashMap::new();
+        map.insert("sub-1::JP-A".to_string(), 65);
+        map.insert("sub-1::JP-B".to_string(), 140);
+        save_persisted_delays(&tmp, &map);
+
+        let loaded = load_persisted_delays(&tmp);
+        assert_eq!(loaded.get("sub-1::JP-A"), Some(&65));
+        assert_eq!(loaded.get("sub-1::JP-B"), Some(&140));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let cands = vec![
+            ("sub-1".to_string(), "JP-Primary".to_string()),
+            ("sub-1".to_string(), "JP-Slow".to_string()),
+            ("sub-1".to_string(), "JP-Fast".to_string()),
+            ("sub-1".to_string(), "JP-Dead".to_string()),
+        ];
+        let mut results = HashMap::new();
+        results.insert(("sub-1".to_string(), "JP-Primary".to_string()), None);
+        results.insert(("sub-1".to_string(), "JP-Slow".to_string()), Some(240));
+        results.insert(("sub-1".to_string(), "JP-Fast".to_string()), Some(72));
+        results.insert(("sub-1".to_string(), "JP-Dead".to_string()), None);
+
+        let primary = ("sub-1".to_string(), "JP-Primary".to_string());
+        let picked = pick_lowest_alive_backup(&cands, &results, &[&primary]);
+        assert_eq!(
+            picked,
+            Some((("sub-1".to_string(), "JP-Fast".to_string()), 72))
         );
     }
 }

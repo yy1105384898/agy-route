@@ -593,8 +593,24 @@ fn render_kernel_status_card(
         )
         .child({
             let using_mihomo_hop = ws.settings.is_using_mihomo_hop();
+            let hc_enabled = ws.settings.mihomo_hop_health_check_enabled;
+            let hc_interval = ws.settings.mihomo_hop_health_check_interval_secs.clamp(10, 300);
+            let failover_active = m.hop_failover_active;
+            let hop_dead = m.hop_alive == Some(false) && !failover_active;
+            let primary_name = m
+                .hop_primary_node_name
+                .as_deref()
+                .unwrap_or(ws.settings.mihomo_hop_node_name.trim());
+            let delay_suffix = match m.hop_delay_ms {
+                Some(ms) => format!(" · 延迟 {ms}ms"),
+                None if m.hop_alive == Some(false) => " · 测活超时".to_string(),
+                None => String::new(),
+            };
             let this_use_hop = this.clone();
             let this_clear_hop = this.clone();
+            let this_hc_toggle = this.clone();
+            let this_hc_now = this.clone();
+            let this_restore = this.clone();
             h_flex()
                 .w_full()
                 .min_w_0()
@@ -603,13 +619,21 @@ fn render_kernel_status_card(
                 .py(px(7.5))
                 .gap(px(8.))
                 .rounded_xl()
-                .bg(if m.hop_active {
+                .bg(if failover_active {
+                    palette.warn_tint
+                } else if hop_dead {
+                    palette.err_tint
+                } else if m.hop_active {
                     palette.ok_tint
                 } else {
                     palette.subtle_bg
                 })
                 .border_1()
-                .border_color(if m.hop_active {
+                .border_color(if failover_active {
+                    palette.accent_amber.opacity(0.45)
+                } else if hop_dead {
+                    palette.status_err.opacity(0.45)
+                } else if m.hop_active {
                     palette.status_ok.opacity(0.4)
                 } else {
                     palette.border
@@ -623,7 +647,11 @@ fn render_kernel_status_card(
                         .items_center()
                         .gap(px(7.))
                         .child(status_dot(
-                            if m.hop_active {
+                            if failover_active {
+                                palette.accent_amber
+                            } else if hop_dead {
+                                palette.status_err
+                            } else if m.hop_active {
                                 palette.status_ok
                             } else if m.hop_node_name.is_some() {
                                 palette.accent_amber
@@ -641,8 +669,17 @@ fn render_kernel_status_card(
                                 .text_size(px(11.5))
                                 .text_color(palette.text_primary)
                                 .child(match m.hop_node_name.as_deref() {
+                                    Some(hn) if failover_active => format!(
+                                        "内置前置 :{MIHOMO_HOP_PORT} [测活已暂切] -> {hn}{delay_suffix}（原主前置「{primary_name}」失活，恢复后自动切回）"
+                                    ),
+                                    Some(hn) if hop_dead => format!(
+                                        "内置前置 :{MIHOMO_HOP_PORT} 测活异常 -> {hn}（{}）",
+                                        m.hop_failover_reason
+                                            .as_deref()
+                                            .unwrap_or("节点测活超时")
+                                    ),
                                     Some(hn) if m.hop_active => format!(
-                                        "内置前置 :{MIHOMO_HOP_PORT} 运行中 -> {hn}（承接分流非 Google 流量与手动节点跳板，可关闭本机 Clash）"
+                                        "内置前置 :{MIHOMO_HOP_PORT} 运行中 -> {hn}{delay_suffix}（挂了自动切已加账号出口，主节点恢复自动切回）"
                                     ),
                                     Some(hn) if using_mihomo_hop => format!(
                                         "内置前置 :{MIHOMO_HOP_PORT} 待拉起 -> {hn}"
@@ -655,58 +692,200 @@ fn render_kernel_status_card(
                         ),
                 )
                 .when(m.hop_node_name.is_some(), |el| {
-                    el.child(
+                    let mut bar = h_flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.));
+                    // 测活开关
+                    bar = bar.child(
                         h_flex()
+                            .id("mihomo-hop-hc-toggle")
                             .flex_shrink_0()
                             .items_center()
-                            .gap(px(6.))
-                            .when(!using_mihomo_hop, |el2| {
-                                el2.child(
-                                    div()
-                                        .id("mihomo-activate-hop")
-                                        .flex_shrink_0()
-                                        .px(px(9.))
-                                        .py(px(4.))
-                                        .rounded_lg()
-                                        .bg(palette.primary_bg)
-                                        .cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.primary_fg)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = this_use_hop.update(cx, |w, _| {
-                                                w.send_cmd(BackendCmd::SwitchLocalHopMode {
-                                                    addr: AppSettings::mihomo_hop_addr(),
-                                                    sync_manual_nodes: true,
-                                                });
-                                            });
-                                        })
-                                        .child("切为当前前置"),
-                                )
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if hc_enabled {
+                                palette.status_ok.opacity(0.45)
+                            } else {
+                                palette.border
                             })
-                            .child(
+                            .bg(if hc_enabled {
+                                palette.ok_tint
+                            } else {
+                                palette.card_solid_bg
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if hc_enabled {
+                                palette.status_ok
+                            } else {
+                                palette.text_muted
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = this_hc_toggle.update(cx, |w, _| {
+                                    w.send_cmd(BackendCmd::SetMihomoHopHealthCheck {
+                                        enabled: !hc_enabled,
+                                        interval_secs: None,
+                                    });
+                                });
+                            })
+                            .child(status_dot(
+                                if hc_enabled {
+                                    palette.status_ok
+                                } else {
+                                    palette.status_idle
+                                },
+                                false,
+                                5.5,
+                            ))
+                            .child(if hc_enabled { "测活:开" } else { "测活:关" }),
+                    );
+                    if hc_enabled {
+                        for secs in [15u64, 30u64, 60u64] {
+                            let active = hc_interval == secs;
+                            let this_iv = this.clone();
+                            bar = bar.child(
                                 div()
-                                    .id("mihomo-clear-hop")
+                                    .id(SharedString::from(format!("mihomo-hop-hc-iv-{secs}")))
+                                    .flex_shrink_0()
+                                    .px(px(6.5))
+                                    .py(px(4.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if active {
+                                        palette.accent_indigo
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if active {
+                                        palette.primary_bg
+                                    } else {
+                                        palette.card_solid_bg
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .text_size(px(10.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        palette.primary_fg
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this_iv.update(cx, |w, _| {
+                                            w.send_cmd(BackendCmd::SetMihomoHopHealthCheck {
+                                                enabled: true,
+                                                interval_secs: Some(secs),
+                                            });
+                                        });
+                                    })
+                                    .child(format!("{secs}s")),
+                            );
+                        }
+                    }
+                    if using_mihomo_hop {
+                        bar = bar.child(
+                            div()
+                                .id("mihomo-hop-hc-now")
+                                .flex_shrink_0()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.card_solid_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(10.5))
+                                .text_color(palette.text_primary)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_hc_now.update(cx, |w, _| {
+                                        w.send_cmd(BackendCmd::TriggerMihomoHopHealthCheckNow);
+                                    });
+                                })
+                                .child("立即测活"),
+                        );
+                    }
+                    if failover_active {
+                        bar = bar.child(
+                            div()
+                                .id("mihomo-hop-restore-primary")
+                                .flex_shrink_0()
+                                .px(px(8.5))
+                                .py(px(4.))
+                                .rounded_lg()
+                                .bg(palette.primary_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.primary_fg)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_restore.update(cx, |w, _| {
+                                        w.send_cmd(BackendCmd::RestorePrimaryMihomoHop);
+                                    });
+                                })
+                                .child("切回主节点"),
+                        );
+                    }
+                    bar = bar
+                        .when(!using_mihomo_hop, |el2| {
+                            el2.child(
+                                div()
+                                    .id("mihomo-activate-hop")
                                     .flex_shrink_0()
                                     .px(px(9.))
                                     .py(px(4.))
                                     .rounded_lg()
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .bg(palette.card_solid_bg)
+                                    .bg(palette.primary_bg)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(palette.subtle_bg))
+                                    .hover(|s| s.opacity(0.9))
                                     .text_size(px(11.))
-                                    .text_color(palette.text_secondary)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary_fg)
                                     .on_click(move |_, _, cx| {
-                                        let _ = this_clear_hop.update(cx, |w, _| {
-                                            w.send_cmd(BackendCmd::ClearMihomoHopNode);
+                                        let _ = this_use_hop.update(cx, |w, _| {
+                                            w.send_cmd(BackendCmd::SwitchLocalHopMode {
+                                                addr: AppSettings::mihomo_hop_addr(),
+                                                sync_manual_nodes: true,
+                                            });
                                         });
                                     })
-                                    .child("停用前置"),
-                            ),
-                    )
+                                    .child("切为当前前置"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("mihomo-clear-hop")
+                                .flex_shrink_0()
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.card_solid_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_bg))
+                                .text_size(px(11.))
+                                .text_color(palette.text_secondary)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this_clear_hop.update(cx, |w, _| {
+                                        w.send_cmd(BackendCmd::ClearMihomoHopNode);
+                                    });
+                                })
+                                .child("停用前置"),
+                        );
+                    el.child(bar)
                 })
         })
         .when_some(m.last_error.clone(), |el, err| {
@@ -1074,7 +1253,14 @@ fn render_subscription_meta_bar(
                                     .child("更新订阅"),
                             )
                         })
-                        .child(
+                        .child({
+                            let enabled_targets: Vec<(String, String)> = sub
+                                .nodes
+                                .iter()
+                                .filter(|n| n.enabled_proxy_id.is_some() || n.is_hop_node || n.is_primary_hop_node)
+                                .map(|n| (sub.id.clone(), n.name.clone()))
+                                .collect();
+                            let fast_mode = ws.mihomo_only_enabled && !enabled_targets.is_empty();
                             h_flex()
                                 .id("mihomo-sub-delay")
                                 .flex_shrink_0()
@@ -1093,13 +1279,18 @@ fn render_subscription_meta_bar(
                                 .text_color(palette.text_primary)
                                 .on_click(move |_, _, cx| {
                                     let id_c = sid_test.clone();
+                                    let tgts = enabled_targets.clone();
                                     let _ = this_test.update(cx, |w, _| {
-                                        w.send_cmd(BackendCmd::TestMihomoSubscriptionDelays(id_c));
+                                        if w.mihomo_only_enabled && !tgts.is_empty() {
+                                            w.send_cmd(BackendCmd::TestMihomoNodesDelays(tgts));
+                                        } else {
+                                            w.send_cmd(BackendCmd::TestMihomoSubscriptionDelays(id_c));
+                                        }
                                     });
                                 })
                                 .child(lucide_icon(CatalogIcon::Zap, 12., palette.accent_amber))
-                                .child("批量测速"),
-                        )
+                                .child(if fast_mode { "测已启用出口" } else { "批量测速" })
+                        })
                         .child(
                             h_flex()
                                 .id("mihomo-sub-delete")
@@ -1166,9 +1357,11 @@ fn render_nodes_panel(
 ) -> impl IntoElement {
     let q = ws.mihomo_search_query.trim();
     let only_enabled = ws.mihomo_only_enabled;
+    let sort_by_delay = ws.mihomo_sort_by_delay;
     let this_toggle_enabled = this.clone();
+    let this_toggle_sort = this.clone();
 
-    let filtered: Vec<&MihomoNodeSummary> = sub
+    let mut filtered: Vec<&MihomoNodeSummary> = sub
         .nodes
         .iter()
         .filter(|n| {
@@ -1187,6 +1380,17 @@ fn render_nodes_panel(
                     .unwrap_or(false)
         })
         .collect();
+
+    if sort_by_delay {
+        filtered.sort_by(|a, b| {
+            a.delay_ms
+                .unwrap_or(u64::MAX)
+                .cmp(&b.delay_ms.unwrap_or(u64::MAX))
+                .then_with(|| b.is_hop_node.cmp(&a.is_hop_node))
+                .then_with(|| b.is_primary_hop_node.cmp(&a.is_primary_hop_node))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
 
     let total_matched = filtered.len();
     let truncated = total_matched > MAX_RENDERED_NODES;
@@ -1255,6 +1459,55 @@ fn render_nodes_panel(
                             6.,
                         ))
                         .child("仅看已启用出口"),
+                )
+                .child(
+                    h_flex()
+                        .id("mihomo-sort-delay")
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(10.))
+                        .py(px(5.5))
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(if sort_by_delay {
+                            palette.blue_tint
+                        } else {
+                            palette.card_solid_bg
+                        })
+                        .border_1()
+                        .border_color(if sort_by_delay {
+                            palette.accent_blue.opacity(0.45)
+                        } else {
+                            palette.border
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if sort_by_delay {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = this_toggle_sort.update(cx, |w, cx| {
+                                w.mihomo_sort_by_delay = !w.mihomo_sort_by_delay;
+                                cx.notify();
+                            });
+                        })
+                        .child(lucide_icon(
+                            CatalogIcon::Zap,
+                            11.5,
+                            if sort_by_delay {
+                                palette.accent_amber
+                            } else {
+                                palette.text_muted
+                            },
+                        ))
+                        .child(if sort_by_delay {
+                            "按延迟低→高"
+                        } else {
+                            "按订阅原序"
+                        }),
                 ),
         )
         .child(
@@ -1357,9 +1610,14 @@ fn render_node_row(
     let this_dialer = this.clone();
 
     let is_hop = node.is_hop_node;
+    let is_primary_hop = node.is_primary_hop_node;
+    let failover_active = ws.mihomo.hop_failover_active;
     let sub_id_hop = sub_id.to_string();
     let node_name_hop = node.name.clone();
     let this_hop = this.clone();
+    let sub_id_delay = sub_id.to_string();
+    let node_name_delay = node.name.clone();
+    let this_delay_one = this.clone();
 
     let probe_pid = node.enabled_proxy_id.clone();
     let this_probe = this.clone();
@@ -1456,13 +1714,45 @@ fn render_node_row(
                                     .px(px(6.))
                                     .py(px(1.))
                                     .rounded_md()
-                                    .bg(palette.blue_tint)
+                                    .bg(if failover_active {
+                                        palette.warn_tint
+                                    } else {
+                                        palette.blue_tint
+                                    })
                                     .border_1()
-                                    .border_color(palette.accent_blue.opacity(0.4))
+                                    .border_color(if failover_active {
+                                        palette.accent_amber.opacity(0.45)
+                                    } else {
+                                        palette.accent_blue.opacity(0.4)
+                                    })
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(format!("内置前置 :{MIHOMO_HOP_PORT}")),
+                                    .text_color(if failover_active {
+                                        palette.accent_amber
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .child(if failover_active {
+                                        format!("暂代前置 :{MIHOMO_HOP_PORT}")
+                                    } else {
+                                        format!("内置前置 :{MIHOMO_HOP_PORT}")
+                                    }),
+                            )
+                        })
+                        .when(is_primary_hop && failover_active, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_md()
+                                    .bg(palette.err_tint)
+                                    .border_1()
+                                    .border_color(palette.status_err.opacity(0.45))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.status_err)
+                                    .child("主前置·失活"),
                             )
                         })
                         .when_some(node.local_bridge_port, |el, lp| {
@@ -1534,11 +1824,24 @@ fn render_node_row(
                 .gap(px(6.))
                 .child(
                     div()
-                        .w(px(52.))
+                        .id(SharedString::from(format!("mihomo-node-delay-{idx}")))
+                        .min_w(px(54.))
+                        .px(px(5.))
+                        .py(px(3.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.subtle_bg))
                         .text_right()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(delay_color)
+                        .on_click(move |_, _, cx| {
+                            let sid = sub_id_delay.clone();
+                            let nm = node_name_delay.clone();
+                            let _ = this_delay_one.update(cx, |w, _| {
+                                w.send_cmd(BackendCmd::TestMihomoNodesDelays(vec![(sid, nm)]));
+                            });
+                        })
                         .child(delay_text),
                 )
                 .child(
@@ -1581,12 +1884,12 @@ fn render_node_row(
                         .py(px(4.5))
                         .rounded_lg()
                         .border_1()
-                        .border_color(if is_hop {
+                        .border_color(if is_primary_hop {
                             palette.status_ok.opacity(0.5)
                         } else {
                             palette.border
                         })
-                        .bg(if is_hop {
+                        .bg(if is_primary_hop {
                             palette.ok_tint
                         } else {
                             palette.card_solid_bg
@@ -1594,12 +1897,12 @@ fn render_node_row(
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.9))
                         .text_size(px(11.))
-                        .font_weight(if is_hop {
+                        .font_weight(if is_primary_hop {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if is_hop {
+                        .text_color(if is_primary_hop {
                             palette.status_ok
                         } else {
                             palette.text_secondary
@@ -1608,7 +1911,7 @@ fn render_node_row(
                             let sid = sub_id_hop.clone();
                             let nm = node_name_hop.clone();
                             let _ = this_hop.update(cx, |w, _| {
-                                if is_hop {
+                                if is_primary_hop {
                                     w.send_cmd(BackendCmd::ClearMihomoHopNode);
                                 } else {
                                     w.send_cmd(BackendCmd::SetMihomoHopNode {
@@ -1618,7 +1921,11 @@ fn render_node_row(
                                 }
                             });
                         })
-                        .child(if is_hop { "全局前置" } else { "设为全局前置" }),
+                        .child(if is_primary_hop {
+                            "全局前置"
+                        } else {
+                            "设为全局前置"
+                        }),
                 )
                 .when_some(probe_pid, |el, pid| {
                     el.child(
@@ -1645,7 +1952,7 @@ fn render_node_row(
                                     cx.notify();
                                 });
                             })
-                            .child(if probing { "检测中…" } else { "测送中" }),
+                            .child(if probing { "检测中…" } else { "实测" }),
                     )
                 })
                 .child(
